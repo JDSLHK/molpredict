@@ -77,7 +77,7 @@ def _build_ms2_index(path: str) -> list[dict]:
             if len(ints) == 0:
                 continue
             out.append({
-                "scan": s.get("num") if ext == ".mzxml" else s.get("index"),
+                "scan": s.get("num") if ext == ".mzxml" else _mzml_scan_num(s),
                 "rt": _ms2_rt(s, ext),
                 "precursor_mz": pm,
                 "charge": z,
@@ -117,7 +117,7 @@ def _build_ms1_index(path: str) -> list[dict]:
         from pyteomics import mzml as reader_mod
         iterator = reader_mod.read(readable)
         get_level = lambda s: s.get("ms level", 1)
-        get_num = lambda s: s.get("index")
+        get_num = lambda s: _mzml_scan_num(s)
         get_rt = lambda s: _mzml_rt(s)
     else:
         raise SpectrumUnavailableError(f"内部错误：不该走到这里（{ext}）")
@@ -304,7 +304,11 @@ def _pack_mzml(s):
     except Exception:
         rt = 0.0
     return (
-        s.get("index"),
+        # ⚠️ 这里也要用 _mzml_scan_num，不能用 s["index"]（2026-12-24）
+        # 这是 find_mz_spectrum 的流式分支，不经过 MS1 缓存。
+        # 如果只改缓存路径不改这里，同一个文件走不同代码路径会给出
+        # 不同的 scan 号 —— 那种 bug 最难查，因为「有时对有时错」。
+        _mzml_scan_num(s),
         rt,
         np.asarray(s["m/z array"], dtype=float),
         np.asarray(s["intensity array"], dtype=float),
@@ -370,6 +374,46 @@ def find_mz_spectrum(path: str, mz: float, tol_da: float = 0.02,
                         "peak_intensity": v,
                     }
     return best
+
+
+def _mzml_scan_num(s) -> int:
+    """从 mzML 的 spectrum 取「扫描号」，要和 Xcalibur / MassHunter 显示的一致。
+
+    🚨 这里踩过坑（2026-12-24 泰哥指出 scan 差 1）
+    --------------------------------
+    原来直接用 pyteomics 给的 s["index"]。但 mzML 的 index 是**从 0 开始的
+    数组下标**，而仪器的扫描号从 1 开始。实测 Blk_01_POS.raw：
+
+        index=7723  →  id="controllerType=0 controllerNumber=1 scan=7724"
+
+    差了整整 1。泰哥拿 Xcalibur 对，Xcalibur 显示 7724，我们显示 7723。
+
+    正确做法是从 id 里解析 `scan=N`。这个字段是 ProteoWizard 转换时从
+    原始 .raw 的控制软件里抄过来的，所以它才是仪器自己的编号。
+
+    为什么不能简单 index + 1：
+      - 合并/跳过某些谱时 index 和 scan 的偏移不是常数
+      - 有些厂商的 mzML 是 nativeID 格式（如 Thermo 的
+        "spectrum=1234"），根本不是 scan=
+    所以按 id 解析，解析不出来才退回 index+1（并保证至少是 1）。
+    """
+    sid = s.get("id") or ""
+    # 常见几种写法：
+    #   controllerType=0 controllerNumber=1 scan=7724     (ProteoWizard)
+    #   spectrum=7724                                       (Thermo nativeID)
+    #   scan=7724
+    for pat in ("scan=", "spectrum=", "index="):
+        i = sid.find(pat)
+        if i >= 0:
+            j = i + len(pat)
+            k = j
+            while k < len(sid) and sid[k].isdigit():
+                k += 1
+            if k > j:
+                return int(sid[j:k])
+    # 兜底：mzML 的 index 从 0 起，仪器编号从 1 起
+    idx = s.get("index")
+    return int(idx) + 1 if idx is not None else 0
 
 
 def _mzml_rt(s) -> float:

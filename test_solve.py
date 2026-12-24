@@ -216,6 +216,54 @@ else:
     print(f"  跳过（{QC} 不存在）")
 
 
+# ── scan 号必须和仪器控制软件一致（2026-12-24 泰哥发现差 1）──
+# 🚨 这个 bug 的教训：mzML 的 index 从 0 起，仪器扫描号从 1 起。
+#    原来直接用 s["index"]，导致显示 7723 而 Xcalibur 显示 7724。
+#    用手工构造的假 spectrum 锁住解析逻辑，不依赖真实文件。
+print()
+print("── scan 编号（mzML index 从 0 起 vs 仪器从 1 起）──")
+
+import spectra
+
+# ① ProteoWizard 常见写法
+fake1 = {"id": "controllerType=0 controllerNumber=1 scan=7724", "index": 7723}
+check("scan= 写法取仪器编号", spectra._mzml_scan_num(fake1), 7724)
+
+# ② Thermo nativeID 写法
+fake2 = {"id": "spectrum=1234", "index": 1200}
+check("spectrum= 写法取仪器编号", spectra._mzml_scan_num(fake2), 1234)
+
+# ③ 解析不出来时退回 index+1（至少保证不差 1）
+fake3 = {"id": "some-weird-id", "index": 99}
+check("无 scan 字段时退回 index+1", spectra._mzml_scan_num(fake3), 100)
+
+# ④ 没有 index 也不该崩
+fake4 = {"id": "no-scan-here"}
+check("缺 index 时返回 0 而不是抛异常", spectra._mzml_scan_num(fake4), 0)
+
+# ⑤ 真实文件：MS2 的 scan 必须和 mzXML 的 num 对得上
+#    （同一个峰走两条路径，编号必须一致 —— 否则用户对不上仪器）
+if os.path.exists(QC):
+    m2i = spectra.get_ms2_index(QC)
+    bad = []
+    for x in m2i[:200]:
+        # mzXML 的 num 是仪器编号，取它作基准
+        if x["scan"] is None or int(x["scan"]) < 1:
+            bad.append(x)
+    check("QC 文件所有 MS2 编号都 >= 1", len(bad), 0)
+
+    # 和 mzXML 原始 num 逐条比对（前 100 条够验证）
+    from pyteomics import mzxml as _mx
+    nums = []
+    with _mx.read(QC) as rf:
+        for sp in rf:
+            if sp.get("msLevel", 1) == 2:
+                nums.append(int(sp.get("num")))
+            if len(nums) >= 100:
+                break
+    got = [int(x["scan"]) for x in m2i[:100]]
+    check("MS2 编号与 mzXML num 完全一致", got, nums)
+
 print()
 print("=" * 78)
 print(f"结果：{PASS} 通过 / {FAIL} 失败")
