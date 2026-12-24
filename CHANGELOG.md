@@ -1,5 +1,39 @@
 # 更新日志
 
+## v1.0.2 — 2026-12-24
+
+修 scan 号跟 Xcalibur 差 1 的问题。
+
+### 修复：二级谱 scan 显示比 Xcalibur 小 1
+
+pyteomics 给出的 mzML `index` 是**从 0 开始的数组下标**，而仪器的扫描号
+从 1 开始。原来直接读 `index`，所以每个 scan 号都比 Xcalibur 小 1。
+
+实测 `Blk_01_POS.raw`：
+
+```
+index=7723   id="controllerType=0 controllerNumber=1 scan=7724"
+```
+
+Xcalibur 显示 7724，我们显示 7723。同位素谱同理：真实 scan 7723，
+我们显示 7722。
+
+改成从 `id` 里解析 `scan=N`。这个值是 ProteoWizard 转换时从采集软件抄
+过来的，所以它才是用户在 Xcalibur / MassHunter 里看到的编号。
+
+为什么不直接 `index + 1`：合并或跳过某些谱时偏移不是常数；而且 Thermo
+的 nativeID 写的是 `spectrum=N` 不是 `scan=N`。两种都处理，解析不出来才
+退回 `index+1`，保证不会再差 1。
+
+三处读取的地方全部改掉 —— MS1 缓存、MS2 索引、`find_mz_spectrum` 的流式
+分支。只改一部分会导致同一个文件走不同代码路径时 scan 号不一致，那种
+bug 最难查。
+
+### 测试
+
+新增 6 项断言覆盖各种 id 写法、兜底分支，以及「MS2 编号必须与 mzXML 的
+num 字段一致」的交叉验证。现在共 304 项。
+
 ## v1.0.1 — 2026-12-24
 
 修一个会让 `.raw` 完全没法用的 bug。
