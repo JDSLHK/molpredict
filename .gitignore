@@ -1,6 +1,10 @@
 # 构建产物
 build/
 dist/
+# 换个目录构建时用的（2026-12-24：dist/ 里有旧产物要保留对照，
+# 就不能让 PyInstaller 去删它，改用 --distpath 指定新目录）
+build_new/
+dist_new/
 
 # Python
 __pycache__/
