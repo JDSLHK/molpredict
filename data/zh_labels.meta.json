@@ -1,0 +1,8 @@
+{
+  "source": "Wikidata (CC0)",
+  "property": "P683 (ChEBI ID) → rdfs:label @zh",
+  "built": "2026-12-23 15:29",
+  "n_labels": 3255,
+  "note": "Wikidata 中文标签繁简混杂，使用前需 OpenCC 转简体。没有标签的化合物不补译 —— 宁可显示英文名，也不要编一个可能是错的中文名。",
+  "converted": "OpenCC t2s"
+}

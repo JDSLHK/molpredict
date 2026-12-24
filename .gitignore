@@ -1,0 +1,54 @@
+# 构建产物
+build/
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# 原始质谱数据（体积大、含实验数据，不进版本库）
+*.raw
+*.mzML
+*.mzXML
+*.wiff
+*.wiff.scan
+*.xlsx
+!docs/*.xlsx
+
+# 构建化合物库时的中间下载（45 MB，能随时重新下）
+data/_chebi/
+data/_lipidmaps/
+
+# 从 compounds.json.gz 派生的中间文件（能重新生成，不要提交）
+_chebi_ids.txt
+q.json
+data/zh_labels.raw.json
+
+# 临时文件和调试截图
+*.log
+*.tmp
+_*.png
+_s*.png
+_mz*.png
+_title.png
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# 本地 AI 助手的工作记录，不属于项目内容
+.workbuddy/
+
+# 运行输出
+output/
+docs/_e2e_out/
+
+# 本地路径配置
+q.json
+_old_dist/

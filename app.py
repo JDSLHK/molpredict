@@ -1,0 +1,3171 @@
+"""MolPredict —— 分子式预测（界面）
+
+设计原则（泰哥 2026-12-22 定）
+----------------------------
+1. **输入就三样**：m/z、POS/NEG、可选文件。别的不许占地方。
+2. **结论一眼看到**：Top1 分子式 + 可信度，大字，不用找。
+3. **依据必须能查**：点候选能看它的同位素理论值、看碎片能不能解释。
+   只给结论不给依据，等于让人盲信 —— 这是这个软件最不该做的事。
+4. **程序不许卡**：所有分析在后台线程。冷启动要读文件索引，得让用户知道在等什么。
+
+跑法
+----
+    python app.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import traceback
+
+from PySide6.QtCore import Qt, QThread, Signal, QRect, QRectF
+from PySide6.QtGui import (QColor, QFont, QPainter, QPen, QBrush, QFontDatabase,
+                           QFontMetrics)
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QGridLayout,
+    QLabel, QLineEdit, QPushButton, QRadioButton, QButtonGroup,
+    QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
+    QTabWidget, QTextEdit, QFileDialog, QFrame, QSplitter,
+    QScrollArea, QSizePolicy, QAbstractItemView, QToolButton,
+)
+
+import solve as solver
+import core
+import compound_name
+
+
+# ── 配色（浅色，跟泰哥其他工具一致）──────────────────────────────
+BG        = "#f1f5f9"
+CARD      = "#ffffff"
+BORDER    = "#e2e8f0"
+TEXT      = "#0f172a"
+MUTED     = "#64748b"
+PRIMARY   = "#2563eb"
+PRIMARY_D = "#1d4ed8"
+
+C_HIGH    = "#15803d"
+C_MED     = "#a16207"
+C_LOW     = "#b91c1c"
+C_HIGH_BG = "#dcfce7"
+C_MED_BG  = "#fef9c3"
+C_LOW_BG  = "#fee2e2"
+
+RELIABILITY_LABEL = {"high": "高可信", "medium": "中等", "low": "低可信"}
+RELIABILITY_COLOR = {"high": C_HIGH, "medium": C_MED, "low": C_LOW}
+RELIABILITY_BG    = {"high": C_HIGH_BG, "medium": C_MED_BG, "low": C_LOW_BG}
+
+FONT_UI   = "Microsoft YaHei UI"
+FONT_MONO = "Consolas"
+
+
+# ── 后台线程：分析 ────────────────────────────────────────────────
+class AnalyzeWorker(QThread):
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, mz, path, polarity, adduct, ppm):
+        super().__init__()
+        self.mz = mz
+        self.path = path
+        self.polarity = polarity
+        self.adduct = adduct
+        self.ppm = ppm
+
+    def run(self):
+        try:
+            if self.path:
+                res = solver.solve_from_file(
+                    self.mz, self.path, self.polarity,
+                    adduct=self.adduct, ppm=self.ppm,
+                )
+            else:
+                # 没文件：只按质量推断。加合物为 None 时用默认
+                res = solver.solve(
+                    self.mz, self.polarity,
+                    adduct=self.adduct, ppm=self.ppm,
+                )
+            self.done.emit(res)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+class IndexWarmer(QThread):
+    """选完文件就偷偷把索引读进内存，等用户点分析时秒回。"""
+    ready = Signal(int)      # MS1 张数
+    failed = Signal(str)
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+
+    def run(self):
+        try:
+            import spectra
+            idx = spectra.get_ms1_index(self.path)
+            self.ready.emit(len(idx))
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+# ── 小工具：让自动换行的 QLabel 拿到正确高度 ────────────────────
+def _esc(s):
+    """HTML 转义。
+
+    ⚠️ 必须做：QLabel 的 setText 会自动识别富文本（只要字符串里有 <tag>），
+    化合物名里出现 `<` `>` `&` 时（罕见但可能，比如带立体化学的
+    `(3R,4S)-...` 不会有问题，但 `&` 在 `N&N` 这类缩写里会出现），
+    不转义就会被当成标签的一部分吞掉。
+    """
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def fit_wrapped(label):
+    """给自动换行的 QLabel 设好它真正需要的最小高度。
+
+    ⚠️ 这个坑踩过（2026-12-22 截图发现文字重叠）
+    ------------------------------------------
+    QVBoxLayout 给 wordWrap QLabel 分配高度时用的是 heightForWidth，
+    但 QLabel.heightForWidth() 对中文的换行点估得偏少 —— 这段提示文字
+    实测要 3 行 42px，heightForWidth 只给 28px（2 行）。结果第三行
+    画到了卡片外面，正好压在下面的「依据」卡片上。
+
+    sizeHint() 反而是对的（它按理想宽度算行数）。所以这里：
+      1. 先 adjustSize() 让 QLabel 自己重算 sizeHint
+      2. 把 sizeHint 的高度设成最小高度，布局就压不下去
+
+    调用时机：每次 setText 之后。文本变了高度就得重算。
+    """
+    label.adjustSize()
+    label.setMinimumHeight(label.sizeHint().height())
+
+
+# ── 自绘：二级谱棒状图 ────────────────────────────────────────────
+class SpectrumPlot(QWidget):
+    """把 MS2 的碎片画成棒状图，绿色的表示「能被当前分子式解释」。
+
+    为什么自己画不用 matplotlib：同 IsotopeBar —— 省几十 MB 和几秒启动。
+
+    设计要点（2026-12-22 泰哥要求「顺便把二级谱图画一下」）
+    ---------------------------------------------------
+    1. **横轴从谱里最小 m/z 到母离子**，不固定 0~最大值 ——
+       否则碎片全挤在右边一小块，看不清。
+    2. **纵轴用相对强度（最强者=100%）**，符合质谱图惯例。
+    3. **能解释的碎片画绿、解释不了的画灰**，一眼能看出匹配情况。
+       这是这个图唯一比表格强的地方 —— 表格要一行一行读，
+       图能一秒告诉你「大部分峰都对上了还是大部分对不上」。
+    4. **母离子位置画一条虚线**，让用户知道碎片应该落在哪边。
+    5. 峰太多时按强度取前 N 个，否则细线糊成一片。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.peaks: list[tuple[float, float]] = []
+        self.explain: dict[float, bool] = {}
+        self.precursor: float | None = None
+        self.setMinimumHeight(230)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_data(self, peaks, explain_map=None, precursor=None):
+        """peaks: [(mz, intensity), ...]；explain_map: {round(mz,4): bool}"""
+        self.peaks = list(peaks or [])
+        self.explain = explain_map or {}
+        self.precursor = precursor
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        W, H = self.width(), self.height()
+        # 上边距要同时放得下「图例」和纵轴 100% 刻度，所以给 38
+        pad_l, pad_r, pad_t, pad_b = 52, 40, 38, 34
+        w = W - pad_l - pad_r
+        h = H - pad_t - pad_b
+        if w <= 20 or h <= 20 or not self.peaks:
+            p.setPen(QPen(QColor(MUTED)))
+            p.setFont(QFont(FONT_UI, 9))
+            p.drawText(self.rect(), Qt.AlignCenter, "没有二级谱数据")
+            return
+
+        # ── 坐标范围 ──
+        mzs = [m for m, _ in self.peaks]
+        max_i = max((i for _, i in self.peaks), default=1.0) or 1.0
+        x_lo = min(mzs) - 2
+        x_hi = max(mzs) + 2
+        # 母离子如果比所有碎片都大，把它包含进来（画虚线用）
+        if self.precursor and self.precursor > x_hi:
+            x_hi = self.precursor + 4
+        if x_hi - x_lo < 10:
+            x_hi = x_lo + 10
+
+        # 🚨 纵轴必须用平方根压缩，不然弱碎片全贴零线看不见
+        # ------------------------------------------------------
+        # 第一版直接线性画（2026-12-22 截图发现问题）：
+        # 这张谱基峰 86.0965 = 100%，母峰残留 132.1021 = 54%，
+        # 而其余 20 多个碎片强度都在 0.1~5%。
+        # 线性尺度下，5% 只有 5% 的高度（图上几乎为零），
+        # 0.5% 完全看不见 —— 整张图就剩两根高线，其余全是贴地的点。
+        #
+        # 但质谱图的意义恰恰在**弱碎片**上：强峰往往只有一两个，
+        # 结构信息都藏在弱峰里。而且用户看这张图的目的是「哪些碎片
+        # 能被解释」，看不清就等于没画。
+        #
+        # 用 sqrt 压缩：5% → 22% 高度，1% → 10%，0.25% → 5%，都看得见。
+        # 同时纵轴刻度标真实百分比（不是 sqrt 值），不骗人。
+        def Y(inten):
+            return pad_t + h - (inten / max_i) ** 0.5 * h
+
+        def X(mz):
+            return pad_l + (mz - x_lo) / (x_hi - x_lo) * w
+
+        # ── 背景网格 + 纵轴刻度 ──
+        p.setFont(QFont(FONT_UI, 7))
+        # 刻度选 sqrt 后分布均匀的几个真实百分比（标的是真实值，不是 sqrt 值）
+        for frac_pct in (0, 1, 4, 9, 25, 49, 100):
+            y = Y(frac_pct / 100 * max_i)
+            if y < pad_t - 2 or y > pad_t + h + 2:
+                continue
+            p.setPen(QPen(QColor("#e2e8f0"), 1, Qt.DotLine))
+            p.drawLine(pad_l, int(y), pad_l + w, int(y))
+            p.setPen(QPen(QColor(MUTED)))
+            p.drawText(QRect(0, int(y) - 8, pad_l - 6, 16),
+                       Qt.AlignRight | Qt.AlignVCenter, f"{frac_pct}")
+
+        # ── 横轴刻度 ──
+        n_tick = 6
+        for k in range(n_tick + 1):
+            mz = x_lo + (x_hi - x_lo) * k / n_tick
+            x = X(mz)
+            p.setPen(QPen(QColor("#cbd5e1"), 1))
+            p.drawLine(int(x), pad_t + h, int(x), pad_t + h + 4)
+            p.setPen(QPen(QColor(MUTED)))
+            p.drawText(QRect(int(x) - 28, pad_t + h + 6, 56, 14),
+                       Qt.AlignCenter, f"{mz:.0f}")
+
+        # ── 母离子虚线 ──
+        if self.precursor and x_lo <= self.precursor <= x_hi:
+            xp = X(self.precursor)
+            pen = QPen(QColor(PRIMARY), 1, Qt.DashLine)
+            p.setPen(pen)
+            p.drawLine(int(xp), pad_t, int(xp), pad_t + h)
+            p.setFont(QFont(FONT_UI, 7))
+            p.setPen(QPen(QColor(PRIMARY)))
+            # 虚线基本落在右端，标签右对齐到虚线内侧，永远不会被裁
+            p.drawText(QRect(max(2, int(xp) - 96), pad_t - 15, 96, 13),
+                       Qt.AlignRight | Qt.AlignVCenter, f"母离子 {self.precursor:.2f}")
+
+        # ── 碎片棒 ──
+        # 棒太细会糊，按可用宽度决定线宽
+        bar_w = max(1, min(3, int(w / max(len(self.peaks), 1) * 0.6)))
+        for mz, inten in self.peaks:
+            x = X(mz)
+            y = Y(inten)
+            ok = self.explain.get(round(mz, 4))
+            if ok is True:
+                col = QColor(C_HIGH)
+            elif ok is False:
+                col = QColor("#94a3b8")
+            else:
+                col = QColor(MUTED)
+            p.setPen(QPen(col, 1))
+            p.setBrush(QBrush(col))
+            p.drawRect(QRectF(x - bar_w / 2, y, bar_w, pad_t + h - y))
+
+        # ── 轴标签 ──
+        p.setPen(QPen(QColor(MUTED)))
+        p.setFont(QFont(FONT_UI, 8))
+        p.drawText(QRect(pad_l, H - 14, 60, 12), Qt.AlignLeft, "m/z")
+        p.save()
+        p.translate(12, pad_t + h / 2)
+        p.rotate(-90)
+        p.drawText(QRect(-40, -8, 80, 14), Qt.AlignCenter, "相对强度%")
+        p.restore()
+
+        # ── 图例（左上角，避免和右侧的母离子标签打架） ──
+        # 用 QFontMetrics 实测字宽来排布，不然不同 DPI/缩放下字会叠在一起
+        f_leg = QFont(FONT_UI, 8)
+        p.setFont(f_leg)
+        fm = QFontMetrics(f_leg)
+        lx = pad_l + 4
+        ly = 2
+        for col, txt in ((C_HIGH, "能解释"), ("#94a3b8", "解释不了"), (MUTED, "未参与打分")):
+            p.setPen(QPen(QColor(col), 3))
+            p.drawLine(lx, ly + 8, lx + 12, ly + 8)
+            p.setPen(QPen(QColor(MUTED)))
+            tw = fm.horizontalAdvance(txt)
+            p.drawText(QRect(lx + 16, ly, tw + 6, 16),
+                       Qt.AlignLeft | Qt.AlignVCenter, txt)
+            lx += 16 + tw + 16
+
+
+# ── 自绘：同位素柱状对比 ──────────────────────────────────────────
+class ScoreBoard(QWidget):
+    """结论卡里的评分区：一个大分数 + 五星 + 三项小分条。
+
+    🚨 为什么自绘而不是用 QLabel 拼（2026-12-23）
+    -----------------------------------------
+    「总分 + 星级 + 三项分条」如果用 QLabel 一格一格拼，会有两个问题：
+      ① 分条要用 QFrame 设固定宽度模拟进度条，窗口一缩放就错位；
+      ② 数字和星星的基线对不齐 —— QLabel 的默认对齐是顶端，不是基线。
+    自绘一次画完，宽高都由我控制，缩窗口也不会歪。
+
+    🚨 设计上刻意做的事
+    ---------------
+    · 总分用**大字号**：一眼就是它，不是一堆小字里找一个数
+    · 星级画成真星星（★），不是文字：「★★★★☆」在任何字体里都能渲染，
+      但用 QPainter 画能控制大小和间距，跟分数对齐
+    · 三项分条**标注哪一项缺数据**：空白条 + 「无数据」比省略更诚实，
+      省略会让人以为「没这一项」，其实是「有这项但这次没测到」
+    """
+
+    ROW_H = 26
+    HEAD_H = 74
+
+    def __init__(self):
+        super().__init__()
+        self.grade: dict = {}
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(self.HEAD_H + self.ROW_H * 3 + 10)
+
+    def set_grade(self, grade: dict | None):
+        self.grade = grade or {}
+        self.update()
+
+    # 三行的定义：（键, 标签, 说明）
+    ROWS = [
+        ("mz_score", "m/z 吻合", "按绝对偏差分档"),
+        ("iso_score", "同位素吻合", "M+1 / M+2 实测 vs 理论"),
+        ("ms2_score", "二级谱吻合", "碎片解释率超出随机的量"),
+    ]
+
+    @staticmethod
+    def _bar_color(score: float) -> str:
+        if score >= 80:
+            return C_HIGH
+        if score >= 50:
+            return C_MED
+        return C_LOW
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        # 🚨 必须先擦底（2026-12-23 真实截图抓到的 bug）
+        # -------------------------------------------------
+        # QWidget 自绘时**不会自动清空背景**。第一版漏了这句，
+        # 连续分析两个峰时新旧文字全叠在一起 —— 截图里
+        # 「同位素吻合」标签和上一次的「49」压在同一位置，糊成一团。
+        # IsotopeBar 有这个 fillRect，这里照做。
+        p.fillRect(self.rect(), QColor(CARD))
+
+        g = self.grade
+        if not g.get("available"):
+            p.setPen(QColor(MUTED))
+            p.setFont(QFont(FONT_UI, 9))
+            p.drawText(self.rect(), Qt.AlignCenter, "还没有评分")
+            return
+
+        total = g.get("total", 0)
+        stars = g.get("stars", 0)
+        color = QColor(self._bar_color(total))
+
+        # ---- 左侧：大分数 + /100 ----
+        # 分数和「/100」必须贴在一起读成「83 分」，中间不能插东西。
+        x = 2
+        color = QColor(self._bar_color(total))
+        p.setPen(color)
+        f = QFont(FONT_UI, 30)
+        f.setBold(True)
+        p.setFont(f)
+        num = str(total)
+        p.drawText(QRect(x, 0, 90, 46), Qt.AlignLeft | Qt.AlignVCenter, num)
+        w_num = QFontMetrics(f).horizontalAdvance(num)
+
+        p.setPen(QColor(MUTED))
+        p.setFont(QFont(FONT_UI, 9))
+        p.drawText(QRect(x + w_num + 3, 16, 44, 26),
+                   Qt.AlignLeft | Qt.AlignVCenter, "/100")
+
+        # ---- 第二行：星级 + 一句话结论 ----
+        # 星星和判定语放同一行，读起来是「★★★★☆ 这个结果可以采信」。
+        # 第一版把星星放在分数右边、判定语又扔到最右，中间空出一大片，
+        # 三者没构成一句话。改成竖着两行：分数 / 星星 + 结论。
+        sx = 4
+        sy = 56
+        for i in range(5):
+            self._draw_star(p, sx + 7 + i * 20, sy, 8.5,
+                            QColor("#f59e0b") if i < stars else QColor("#e2e8f0"))
+
+        p.setPen(color)
+        f2 = QFont(FONT_UI, 10)
+        f2.setBold(True)
+        p.setFont(f2)
+        verdict = ("这个结果可以采信" if total >= 85 else
+                   "比较可信，建议核一遍关键证据" if total >= 70 else
+                   "中等，只能当参考" if total >= 50 else
+                   "证据不足，别直接采信" if total >= 30 else
+                   "基本可以否定，不要用")
+        p.drawText(QRect(sx + 5 * 20 + 6, sy - 11,
+                         max(60, self.width() - sx - 112), 22),
+                   Qt.AlignLeft | Qt.AlignVCenter, verdict)
+
+        # ---- 分条 ----
+        y = self.HEAD_H
+        lab_w = 84
+        bar_x = lab_w + 6
+        bar_w = max(60, self.width() - bar_x - 96)
+        for key, label, tip in self.ROWS:
+            v = g.get(key)
+            p.setPen(QColor(TEXT))
+            p.setFont(QFont(FONT_UI, 8.5))
+            p.drawText(QRect(0, y, lab_w, self.ROW_H),
+                       Qt.AlignLeft | Qt.AlignVCenter, label)
+
+            if v is None:
+                # 缺数据：**连轨道都不画**（2026-12-23 截图发现两次）
+                # ------------------------------------------------
+                # 第一版：画轨道 + 在轨道上写「无数据」+ 右边还留着数字位。
+                #         → 上一次的分数残影留在右边（灰 75）
+                # 第二版：去掉数字位，但轨道还画着，右边又补一句说明。
+                #         → 「无数据」和「碎片解释率…」两个字串压在同一个
+                #           轨道上，糊成一片（截图放大后很清楚）。
+                # 现在：不画轨道，只用一行灰字说「无数据（原因）」。
+                # **没有条 = 没有这个证据**，视觉上比半条更准确。
+                p.setPen(QColor("#94a3b8"))
+                p.setFont(QFont(FONT_UI, 8))
+                p.drawText(QRect(bar_x, y, bar_w + 52, self.ROW_H),
+                           Qt.AlignLeft | Qt.AlignVCenter,
+                           f"无数据　·　{tip}")
+            else:
+                # 轨道
+                track = QRectF(bar_x, y + 8, bar_w, 10)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(QColor("#eef2f7")))
+                p.drawRoundedRect(track, 5, 5)
+
+                fill_w = max(3.0, bar_w * min(100.0, max(0.0, v)) / 100.0)
+                p.setBrush(QBrush(QColor(self._bar_color(v))))
+                p.drawRoundedRect(QRectF(bar_x, y + 8, fill_w, 10), 5, 5)
+
+                p.setPen(QColor(self._bar_color(v)))
+                f3 = QFont(FONT_MONO, 9)
+                f3.setBold(True)
+                p.setFont(f3)
+                p.drawText(QRect(bar_x + bar_w + 6, y, 44, self.ROW_H),
+                           Qt.AlignRight | Qt.AlignVCenter, str(v))
+
+            y += self.ROW_H
+
+    @staticmethod
+    def _draw_star(p: QPainter, cx: float, cy: float, r: float, color: QColor):
+        """画一个五角星。用极坐标算 10 个顶点（外 5 + 内 5 交替）。"""
+        import math
+        path = []
+        for i in range(10):
+            rad = r if i % 2 == 0 else r * 0.42
+            ang = -math.pi / 2 + i * math.pi / 5
+            path.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+        from PySide6.QtGui import QPolygonF
+        from PySide6.QtCore import QPointF
+        poly = QPolygonF([QPointF(a, b) for a, b in path])
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(color))
+        p.drawPolygon(poly)
+
+
+class IsotopeBar(QWidget):
+    """实测 vs 理论 同位素强度对比。
+
+    为什么自己画不用 matplotlib：
+    引进 matplotlib 要几十 MB 和几秒启动时间，就为了几根柱子 —— 不值。
+    而且这个图要嵌在信息流里，越轻越好。
+
+    ⚠️ 两个设计决定（2026-12-22 截图验证后改）
+    ----------------------------------------
+    1. **纵轴不从 0 到最大值均分，而是用对数或压缩尺度？不用 —— 改成
+       把 M 排除在「最大值」之外单独标。**
+       原来 M=100% 占满高度，M+1=11% 只能画 1/9 高，肉眼看像没有。
+       但同位素比值的意义恰恰在 M+1/M+2 上，M 本身没有信息量
+       （它恒等于 100%）。所以：**M 柱固定画到顶部并标 100%，纵轴刻度
+       按 M+1 及之后的最大值算**，这样 M+1/M+2 的差异才看得清。
+
+    2. **图例移到右侧竖排，不跟数值标签抢同一条底线。**
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.observed: dict[str, float] = {}
+        self.theory: dict[str, float] = {}
+        self.setMinimumHeight(170)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._labels: list[str] = []
+
+    def set_data(self, observed, theory):
+        self.observed = observed or {}
+        self.theory = theory or {}
+        keys = []
+        for k in ("M", "M+1", "M+2", "M+3", "M+4"):
+            if self.observed.get(k) is not None or self.theory.get(k) is not None:
+                keys.append(k)
+        self._labels = keys
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor(CARD))
+
+        if not self._labels:
+            p.setPen(QColor(MUTED))
+            p.setFont(QFont(FONT_UI, 9))
+            p.drawText(self.rect(), Qt.AlignCenter, "没有同位素数据")
+            return
+
+        pad_l, pad_r, pad_t, pad_b = 46, 96, 22, 38
+        w = self.width() - pad_l - pad_r
+        h = self.height() - pad_t - pad_b
+        n = len(self._labels)
+        slot = w / n
+        bar_w = min(40, slot * 0.36)
+
+        # 纵轴量程：M 柱固定满高（它恒为 100%，没有信息量），
+        # 其余按 M+1 及之后的最大值定，让差异看得清。
+        others = [self.observed.get(k, 0) or 0 for k in self._labels[1:]]
+        others += [self.theory.get(k, 0) or 0 for k in self._labels[1:]]
+        vmax = max(max(others) if others else 1.0, 1.0) * 1.25
+
+        # 网格 + 刻度（刻度只标非 M 部分的量程）
+        p.setFont(QFont(FONT_MONO, 7))
+        for i in range(5):
+            y = pad_t + h * i / 4
+            p.setPen(QPen(QColor("#eef2f7"), 1))
+            p.drawLine(int(pad_l), int(y), int(pad_l + w), int(y))
+            val = vmax * (4 - i) / 4
+            p.setPen(QColor(MUTED))
+            p.drawText(0, int(y) - 7, pad_l - 6, 14,
+                       Qt.AlignRight | Qt.AlignVCenter, f"{val:.0f}")
+
+        for i, k in enumerate(self._labels):
+            cx = pad_l + slot * (i + 0.5)
+            obs = self.observed.get(k)
+            theo = self.theory.get(k)
+
+            def bar_h(v):
+                if v is None or v <= 0:
+                    return 0.0
+                if k == "M":
+                    return h          # M 固定满高
+                return h * min(v, vmax) / vmax
+
+            # 理论：空心柱（在后面，稍宽）
+            if theo is not None and theo > 0:
+                bh = bar_h(theo)
+                x = cx - bar_w - 1
+                p.setPen(QPen(QColor("#94a3b8"), 1.4))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(int(x), int(pad_t + h - bh), int(bar_w), int(bh))
+
+            # 实测：实心柱（在前面）
+            if obs is not None and obs > 0:
+                bh = bar_h(obs)
+                x = cx + 1
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(QColor(PRIMARY if k == "M" else "#60a5fa")))
+                p.drawRect(int(x), int(pad_t + h - bh), int(bar_w), int(bh))
+
+            # 横轴标签
+            p.setPen(QColor(TEXT))
+            p.setFont(QFont(FONT_UI, 8, QFont.Bold))
+            p.drawText(int(cx - slot / 2), int(pad_t + h + 4),
+                       int(slot), 14, Qt.AlignCenter, k)
+
+            # 数值（实测 / 理论）
+            p.setFont(QFont(FONT_MONO, 7))
+            if obs is not None:
+                p.setPen(QColor(PRIMARY))
+                txt = f"{obs:.1f}"
+            else:
+                txt = "—"
+                p.setPen(QColor(MUTED))
+            p.drawText(int(cx - slot / 2), int(pad_t + h + 18),
+                       int(slot), 14, Qt.AlignCenter, txt)
+
+        # 图例：竖排放右侧，不跟数值抢底线
+        lx = self.width() - pad_r + 10
+        ly = pad_t + 6
+        p.setFont(QFont(FONT_UI, 7))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor(PRIMARY)))
+        p.drawRect(lx, ly, 9, 8)
+        p.setPen(QColor(MUTED))
+        p.drawText(lx + 13, ly + 8, "实测")
+        ly += 18
+        p.setPen(QPen(QColor("#94a3b8"), 1.2))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(lx, ly, 9, 8)
+        p.setPen(QColor(MUTED))
+        p.drawText(lx + 13, ly + 8, "理论")
+        ly += 18
+        p.setPen(QColor("#94a3b8"))
+        p.drawText(lx, ly + 8, "M 固定满高")
+        p.drawText(lx, ly + 20, "（恒 100%）")
+
+
+# ── 小工具 ────────────────────────────────────────────────────────
+def card(widget=None) -> QFrame:
+    """套一层白底圆角卡片。"""
+    f = QFrame()
+    f.setObjectName("card")
+    lay = QVBoxLayout(f)
+    lay.setContentsMargins(16, 14, 16, 14)
+    lay.setSpacing(8)
+    if widget is not None:
+        lay.addWidget(widget)
+    return f
+
+
+def hline():
+    ln = QFrame()
+    ln.setFrameShape(QFrame.HLine)
+    ln.setStyleSheet(f"color:{BORDER}; background:{BORDER}; max-height:1px;")
+    return ln
+
+
+def fmt_pct(v, digits=1):
+    return "—" if v is None else f"{v:.{digits}f}%"
+
+
+# ── 主窗口 ────────────────────────────────────────────────────────
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("MolPredict · 分子式预测")
+        self.resize(1180, 800)
+
+        self.file_path: str = ""
+        self.result: dict | None = None
+        self.worker: AnalyzeWorker | None = None
+        self.warmer: IndexWarmer | None = None
+        self._filling_table = False
+
+        self._build_ui()
+        self._apply_style()
+        self._set_status("输入 m/z 后按回车；有 .raw/.mzXML 就选上，能多用同位素和二级谱。")
+
+    # ---------------- UI ----------------
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # 顶部控制条
+        outer.addWidget(self._build_topbar())
+
+        # 主体：左右分栏
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self._build_left_scrolled())
+        split.addWidget(self._build_right())
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([400, 780])
+        outer.addWidget(split, 1)
+
+        # 状态栏
+        self.status = QLabel()
+        self.status.setObjectName("status")
+        outer.addWidget(self.status)
+
+    def _build_left_scrolled(self):
+        """给左栏套一层 QScrollArea。
+
+        🚨 为什么必须加（2026-12-23 真实截图抓到的 bug）
+        --------------------------------------------
+        加了评分板（188px）之后，左栏总高度超出了窗口：
+        结论卡 ~480 + 依据卡 ~250 + 警告框 ~200 + 按钮 ≈ 950px，
+        而窗口才 900 高。**没有滚动区域时 Qt 不会压缩，而是让控件互相重叠** ——
+        截图里「依据」卡直接压在了评分板的「同位素吻合」那一行上面，
+        文字糊成一团。
+
+        加了之后：内容再多也只会出现滚动条，不会重叠。
+        横向不滚动（setHorizontalScrollBarPolicy=AlwaysOff）——
+        宽度由 splitter 决定，内容自适应。
+        """
+        inner = self._build_left()
+        sc = QScrollArea()
+        sc.setWidget(inner)
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        sc.viewport().setAutoFillBackground(False)
+        inner.setAutoFillBackground(False)
+        sc.setStyleSheet("QScrollArea { background: transparent; }")
+        return sc
+
+    def _build_topbar(self):
+        bar = QFrame()
+        bar.setObjectName("topbar")
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(18, 12, 18, 12)
+        h.setSpacing(10)
+
+        # 标题：英文名做大、中文名做小（2026-12-24 定名 MolPredict）
+        # 用 QHBoxLayout 拼两个 QLabel 而不是一个串「MolPredict 分子式预测」——
+        # 两者字号不同，一个 QLabel 只能设一种样式。
+        tbox = QWidget()
+        tl = QHBoxLayout(tbox)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(7)
+        title = QLabel("MolPredict")
+        title.setObjectName("appTitle")
+        tl.addWidget(title)
+        sub = QLabel("分子式预测")
+        sub.setObjectName("appSub")
+        tl.addWidget(sub)
+        # 两个标签基线对齐（大字号和小字号并排时默认顶上对齐，看着会偏）
+        tl.setAlignment(sub, Qt.AlignBottom)
+        tl.setAlignment(title, Qt.AlignBottom)
+        h.addWidget(tbox)
+        h.addSpacing(18)
+
+        h.addWidget(QLabel("m/z"))
+        self.mz_edit = QLineEdit()
+        # ⚠️ 占位符不能写成一串纯数字（2026-12-24 截图发现）
+        # ------------------------------------------------
+        # 原来写 "317.0564"。空态且输入框有焦点时，光标正好压在
+        # 第一位数字上，渲染出来像 "17.0564" —— 截图里就是这样，
+        # 看着像首位被裁掉了。加上「例」字，光标落在「例」前面，
+        # 即使叠上也一眼能看出那是提示而不是真实输入。
+        self.mz_edit.setPlaceholderText("例 317.0564")
+        self.mz_edit.setFixedWidth(150)
+        self.mz_edit.setObjectName("mzEdit")
+        self.mz_edit.returnPressed.connect(self._on_analyze)
+        h.addWidget(self.mz_edit)
+
+        h.addSpacing(14)
+        self.rb_pos = QRadioButton("POS")
+        self.rb_neg = QRadioButton("NEG")
+        self.rb_pos.setChecked(True)
+        grp = QButtonGroup(self)
+        grp.addButton(self.rb_pos)
+        grp.addButton(self.rb_neg)
+        self.rb_pos.toggled.connect(self._on_polarity_changed)
+        h.addWidget(self.rb_pos)
+        h.addWidget(self.rb_neg)
+
+        h.addSpacing(18)
+        self.file_btn = QPushButton("选择文件…")
+        self.file_btn.setObjectName("ghostBtn")
+        self.file_btn.clicked.connect(self._on_pick_file)
+        h.addWidget(self.file_btn)
+
+        self.file_label = QLabel("未选文件（只按质量推断）")
+        self.file_label.setObjectName("fileLabel")
+        self.file_label.setMinimumWidth(200)
+        h.addWidget(self.file_label)
+
+        self.clear_btn = QToolButton()
+        self.clear_btn.setText("✕")
+        self.clear_btn.setToolTip("清除已选文件")
+        self.clear_btn.setObjectName("clearBtn")
+        self.clear_btn.clicked.connect(self._on_clear_file)
+        self.clear_btn.hide()
+        h.addWidget(self.clear_btn)
+
+        h.addStretch(1)
+
+        # 高级：加合物 + ppm
+        h.addWidget(QLabel("加合物"))
+        self.adduct_box = QComboBox()
+        self.adduct_box.setFixedWidth(150)
+        h.addWidget(self.adduct_box)
+
+        h.addSpacing(6)
+        h.addWidget(QLabel("±ppm"))
+        self.ppm_box = QComboBox()
+        # ⚠️ 最高档放在 30（2026-12-24 泰哥要求）
+        # 30 ppm 以上不再提供选项 —— 评分曲线在 30 ppm 处已经归零，
+        # 再往后放容差只会把明显不可能的质量都纳进来当候选，
+        # 于排序无益，只是把候选表塞满。
+        self.ppm_box.addItems(["3", "5", "10", "20", "30"])
+        self.ppm_box.setCurrentText("5")
+        self.ppm_box.setFixedWidth(64)
+        self.ppm_box.setToolTip(
+            "质量容差。超过 30 ppm 的偏差不算合理候选，故不提供更大档位"
+        )
+        h.addWidget(self.ppm_box)
+
+        h.addSpacing(12)
+        self.go_btn = QPushButton("分析")
+        self.go_btn.setObjectName("goBtn")
+        self.go_btn.clicked.connect(self._on_analyze)
+        h.addWidget(self.go_btn)
+
+        self._on_polarity_changed()
+        return bar
+
+    def _build_left(self):
+        wrap = QWidget()
+        wrap.setObjectName("leftPane")
+        v = QVBoxLayout(wrap)
+        v.setContentsMargins(14, 14, 8, 14)
+        v.setSpacing(12)
+
+        # —— 结论卡片 ——
+        self.concl_card = QFrame()
+        self.concl_card.setObjectName("conclCard")
+        cv = QVBoxLayout(self.concl_card)
+        cv.setContentsMargins(18, 16, 18, 16)
+        cv.setSpacing(6)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.rel_badge = QLabel("—")
+        self.rel_badge.setObjectName("relBadge")
+        self.rel_badge.setAlignment(Qt.AlignCenter)
+        head.addWidget(self.rel_badge)
+        head.addStretch(1)
+        cv.addLayout(head)
+
+        self.top_formula = QLabel("—")
+        self.top_formula.setObjectName("topFormula")
+        self.top_formula.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        cv.addWidget(self.top_formula)
+
+        self.top_conf = QLabel("")
+        self.top_conf.setObjectName("topConf")
+        cv.addWidget(self.top_conf)
+
+        # —— 评分板（2026-12-23 泰哥要求：不要只说「高可信」）——
+        # 这块是软件的「门面」：分析完第一眼就看这里。
+        # 一行大分数 + 五星 + 四条分项，比一个「高可信」标签说得清楚得多。
+        self.score_board = ScoreBoard()
+        cv.addWidget(self.score_board)
+
+        self.rel_note = QLabel("")
+        self.rel_note.setObjectName("relNote")
+        self.rel_note.setWordWrap(True)
+        cv.addWidget(self.rel_note)
+
+        v.addWidget(self.concl_card)
+        self._show_empty_state()
+
+        # —— 依据摘要 ——
+        # 用 QGridLayout 真实控件，不用 QLabel 富文本（见 _render_evidence）
+        self.evid_card = QFrame()
+        self.evid_card.setObjectName("card")
+        self.evid_outer = QVBoxLayout(self.evid_card)
+        self.evid_outer.setContentsMargins(16, 13, 16, 13)
+        self.evid_outer.setSpacing(7)
+        t = QLabel("依据")
+        t.setObjectName("cardTitle")
+        self.evid_outer.addWidget(t)
+        # 放一个容器，每次渲染时清空重建
+        self.evid_body = QWidget()
+        self.evid_grid = QGridLayout(self.evid_body)
+        self.evid_grid.setContentsMargins(0, 0, 0, 0)
+        self.evid_grid.setHorizontalSpacing(10)
+        self.evid_grid.setVerticalSpacing(5)
+        self.evid_grid.setColumnStretch(1, 1)
+        self.evid_outer.addWidget(self.evid_body)
+        self._evid_placeholder = QLabel("还没有分析结果")
+        self._evid_placeholder.setObjectName("evidBody")
+        self._evid_placeholder.setWordWrap(True)
+        self.evid_grid.addWidget(self._evid_placeholder, 0, 0, 1, 2)
+        v.addWidget(self.evid_card)
+
+        # —— 警告 ——
+        self.warn_box = QFrame()
+        self.warn_box.setObjectName("warnBox")
+        wv = QVBoxLayout(self.warn_box)
+        wv.setContentsMargins(14, 11, 14, 11)
+        wv.setSpacing(6)
+        self.warn_title = QLabel("⚠ 需要注意")
+        self.warn_title.setObjectName("warnTitle")
+        wv.addWidget(self.warn_title)
+        self.warn_body = QLabel("")
+        self.warn_body.setObjectName("warnBody")
+        self.warn_body.setWordWrap(True)
+        self.warn_body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        wv.addWidget(self.warn_body)
+        self.warn_box.hide()
+        v.addWidget(self.warn_box)
+
+        v.addStretch(1)
+
+        # —— 复制 ——
+        self.copy_btn = QPushButton("复制完整结果到剪贴板")
+        self.copy_btn.setObjectName("ghostBtn")
+        self.copy_btn.clicked.connect(self._on_copy)
+        self.copy_btn.setEnabled(False)
+        v.addWidget(self.copy_btn)
+
+        return wrap
+
+    def _build_right(self):
+        wrap = QWidget()
+        v = QVBoxLayout(wrap)
+        v.setContentsMargins(8, 14, 14, 14)
+        v.setSpacing(10)
+
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("mainTabs")
+
+        # --- Tab 1 候选式 ---
+        t1 = QWidget()
+        l1 = QVBoxLayout(t1)
+        l1.setContentsMargins(10, 10, 10, 10)
+        l1.setSpacing(8)
+        self.cand_hint = QLabel(
+            "选中任意一行，下面会列出这个分子式对应的全部可能化合物。")
+        self.cand_hint.setObjectName("hint")
+        l1.addWidget(self.cand_hint)
+
+        # 上下两块（2026-12-23 泰哥要求）
+        # ------------------------------------------------------------
+        # 原来第 7 列写「【氨基酸】 L-tyrosine 等 5 个」，但 460px 只放得下
+        # 第一个名字，剩下的 4 个只能在 tooltip 里看 —— 等于藏起来了。
+        # 现在把「同一个分子式的全部候选化合物」单独做成下面这张表，
+        # 一个不漏地列出来。
+        #
+        # 🚨 布局不用 QSplitter（第一版试过，截图打回来了）
+        # --------------------------------------------------
+        # 第一版用 QSplitter 上下分，初始 sizes=[430,150]。实际渲染时
+        # 下方表被拉到 ~300px、还只显示 4 行半要滚动，而上方主表大片空白。
+        # 原因：splitter 的初始 sizes 会被后续 resize 改写，而且两张表
+        # 都想按 sizeHint 撑高，谁都没有先天的「该多大」。
+        #
+        # 现在改成：**下方表按内容定死高度**（库里每式最多 5 个候选，
+        # 所以最多 5 行），剩下的全给主表。主表可能有 30 行候选式，
+        # 它才是需要滚动空间的那个。下方表如果只有 1 个候选，就很矮 ——
+        # 这是对的，自适应。
+
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["#", "分子式", "质量偏差 ppm", "RDBE", "相对领先", "碎片吻合",
+             "化合物类别"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        # 🚨 列宽改法（2026-12-23 泰哥截图「看起来怪怪的」）
+        # ------------------------------------------------------
+        # 原来的问题：7 列宽加起来 1000px，而右栏可视区只有 842px，
+        # 溢出 158px → 底部冒出横向滚动条，右侧「化合物类别」被切掉一半，
+        # 表头还跟着滚动条一起错位。截图里就是这个样子。
+        #
+        # 现在的做法：
+        #   ① 前 6 列**按内容定宽**（够用就行），
+        #   ② 第 7 列用 Stretch 吃掉所有剩余宽度 —— 它本来就是
+        #      最灵活的一列（内容长短差别大），让它自己适应窗口比
+        #      写死像素合理。用户拉大窗口时它跟着变宽，也不会再溢出。
+        #
+        # ⚠️ 之前注释说「Stretch 会把第 6 列压扁」——那是第 6 列也
+        #    参与 Stretch 时的老问题。现在只有最后一列 Stretch，
+        #    前面的全 Fixed，不存在互相挤。**没有横向滚动条**是硬指标。
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Fixed)
+        self.table.setColumnWidth(0, 44)
+        hh.setSectionResizeMode(1, QHeaderView.Fixed)
+        self.table.setColumnWidth(1, 116)
+        for i in (2, 3, 4, 5):
+            hh.setSectionResizeMode(i, QHeaderView.Fixed)
+        self.table.setColumnWidth(2, 104)
+        self.table.setColumnWidth(3, 58)
+        # 第 4 列：列头从「置信度」改成「相对领先」（2026-12-24）
+        # 多了一个汉字，76px 会挤到换行/截断，补到 84px
+        self.table.setColumnWidth(4, 84)
+        # 第 6 列：`67% · 0.67` 至少要 118px 才不会挤成一团
+        self.table.setColumnWidth(5, 122)
+        # 第 7 列（化合物类别）吃掉剩余 —— 不设死宽度，否则窗口一窄就溢出
+        hh.setSectionResizeMode(6, QHeaderView.Stretch)
+        # 每一列的表头和单元格对齐都要显式指定，一列都不能漏 ——
+        # Qt 表头默认居中、单元格默认左对齐，漏掉一列就是一行错位。
+        # 文字列左、数字列右、编号列居中。
+        self._set_col_aligns(self.table, [
+            Qt.AlignCenter,                              # 0  #
+            Qt.AlignLeft | Qt.AlignVCenter,              # 1  分子式
+            Qt.AlignRight | Qt.AlignVCenter,             # 2  质量偏差 ppm
+            Qt.AlignCenter,                              # 3  RDBE
+            Qt.AlignRight | Qt.AlignVCenter,             # 4  相对领先
+            Qt.AlignRight | Qt.AlignVCenter,             # 5  碎片吻合
+            Qt.AlignLeft | Qt.AlignVCenter,              # 6  化合物类别
+        ])
+        self.table.itemSelectionChanged.connect(self._on_candidate_selected)
+        # 主表的行高也收紧一点（默认 30px 在 30 行时太占地方）
+        self.table.verticalHeader().setDefaultSectionSize(26)
+        l1.addWidget(self.table, 1)
+
+        # —— 下面的「可能的化合物」明细表 ——
+        comp_box = QWidget()
+        cb = QVBoxLayout(comp_box)
+        cb.setContentsMargins(0, 4, 0, 0)
+        cb.setSpacing(4)
+        self.comp_title = QLabel("可能的化合物")
+        self.comp_title.setObjectName("compTitle")
+        cb.addWidget(self.comp_title)
+
+        # 6 列：加了「中文名」在「名称」右侧（2026-12-23 泰哥要求 ②C）
+        self.comp_table = QTableWidget(0, 6)
+        self.comp_table.setHorizontalHeaderLabels(
+            ["#", "名称", "中文名", "类别", "其他名称", "来源"]
+        )
+        self.comp_table.verticalHeader().setVisible(False)
+        self.comp_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.comp_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.comp_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.comp_table.setAlternatingRowColors(True)
+        self.comp_table.setShowGrid(False)
+        # 行高压到 24px：最多 5 行，不需要那么松
+        self.comp_table.verticalHeader().setDefaultSectionSize(24)
+        ch = self.comp_table.horizontalHeader()
+        # 🚨 同样是列宽溢出（2026-12-23 泰哥截图）
+        # 原来 36+280+150+120+240+100 = 926px，可视区 828px，溢出 98px，
+        # 底部一条横向滚动条 + 右侧「来源」列被切掉。
+        #
+        # 改法：只有「名称」「其他名称」两列参与伸缩，其余按内容定宽。
+        # 名称列用 Stretch 而不是 Interactive —— 化合物名最长能有 50 多个
+        # 字符，让它吃掉多余宽度最合理，也不会溢出。
+        ch.setSectionResizeMode(0, QHeaderView.Fixed)
+        self.comp_table.setColumnWidth(0, 38)
+        ch.setSectionResizeMode(1, QHeaderView.Stretch)
+        # 中文名列固定 118px：中文名普遍 2~12 字，够用且整齐。
+        # 用 Interactive 的话不同行长度不一，表看起来会参差不齐。
+        ch.setSectionResizeMode(2, QHeaderView.Fixed)
+        self.comp_table.setColumnWidth(2, 118)
+        ch.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.comp_table.setColumnWidth(3, 96)
+        ch.setSectionResizeMode(4, QHeaderView.Stretch)
+        ch.setSectionResizeMode(5, QHeaderView.Fixed)
+        self.comp_table.setColumnWidth(5, 88)
+        # 表头对齐：6 列全部显式指定（漏一列就是一行错位）
+        self._set_col_aligns(self.comp_table, [
+            Qt.AlignCenter,                              # 0  #
+            Qt.AlignLeft | Qt.AlignVCenter,              # 1  名称
+            Qt.AlignLeft | Qt.AlignVCenter,              # 2  中文名
+            Qt.AlignLeft | Qt.AlignVCenter,              # 3  类别
+            Qt.AlignLeft | Qt.AlignVCenter,              # 4  其他名称
+            Qt.AlignLeft | Qt.AlignVCenter,              # 5  来源
+        ])
+        cb.addWidget(self.comp_table)
+        comp_box.setMinimumHeight(90)
+        # 🚨 布局最终方案：QSplitter + 显示后再设尺寸（第四版）
+        # ----------------------------------------------------------
+        # 前三版全部失败，都记在这里，避免下次再试一遍：
+        #
+        # 第一版 QSplitter + setSizes([430,150])：显示前调用，被布局改写，
+        #   下方表被拉到 300px 只显示 4 行半 + 滚动条。
+        # 第二版 上方表 stretch=1 + 下方表 setFixedHeight：下方表会被推到
+        #   最底部，中间一整块空白（截图 70_ui3_0 第一版）。
+        # 第三版 上方表 setMaximumHeight + 下方表 QSizePolicy.Maximum：
+        #   上方表被压成 1 行还带滚动条（截图 70_ui3_0 第二版）。
+        #
+        # 根本原因：QTableWidget 的 sizeHint 是常量、与行数无关，
+        # 两个都想要「按行数」的布局管理器一定会打起来。
+        # QSplitter 是唯一能让「谁多占」由用户决定的做法，
+        # **但 setSizes 必须在 show() 之后调用**才不会被覆盖。
+        split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self.table)
+        split.addWidget(comp_box)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        self._cand_split = split
+        l1.addWidget(split, 1)
+        # 初始高度按 3 行算，出结果后由 _fit_comp_table() 按实际行数重算
+        self._fit_comp_table(3)
+        self.tabs.addTab(t1, "候选式")
+
+        # --- Tab 2 RDBE 解析（2026-12-23 泰哥定案单开一页）---
+        #
+        # 🚨 这一页的定位：不是「第四个证据」，是「候选的体检报告」
+        # ------------------------------------------------------
+        # 泰哥原本想设计成 m/z / RDBE / 同位素 / MS2 四大块并列。
+        # 但那三块都有独立数据来源（都是测出来的），RDBE 是**算出来的** ——
+        # 给定分子式，它没提供任何新信息。
+        #
+        # 实测证据：m/z 760.5851 的 30 个候选里，正确答案 PC 34:1 和
+        # 错误答案 C38H81N9S3 的 RDBE 都是 3.0，凭 RDBE 完全分不开。
+        #
+        # 所以泰哥最后定成：RDBE 只做两件事 ——
+        #   ① 剔除不合理的分子式（配合其他化学规则一起削候选）
+        #   ② 判断脂质双键数（骨架固定时，这是能算出具体数字的）
+        # 这一页就按这两件事组织，不做「RDBE 支持谁」的打分展示。
+        t_rdbe = QWidget()
+        lr = QVBoxLayout(t_rdbe)
+        lr.setContentsMargins(10, 10, 10, 10)
+        lr.setSpacing(8)
+
+        self.rdbe_title = QLabel("RDBE 解析")
+        self.rdbe_title.setObjectName("cardTitle")
+        lr.addWidget(self.rdbe_title)
+
+        self.rdbe_intro = QLabel("")
+        self.rdbe_intro.setObjectName("hint")
+        self.rdbe_intro.setWordWrap(True)
+        lr.addWidget(self.rdbe_intro)
+
+        # ── 第一块：剔除账本 ──
+        self.rdbe_prune_lbl = QLabel("① 剔除了哪些不合理的分子式")
+        self.rdbe_prune_lbl.setObjectName("subTitle")
+        lr.addWidget(self.rdbe_prune_lbl)
+
+        self.rdbe_prune_note = QLabel("")
+        self.rdbe_prune_note.setObjectName("hint")
+        self.rdbe_prune_note.setWordWrap(True)
+        lr.addWidget(self.rdbe_prune_note)
+
+        # 3 列：原因 / 个数 / 为什么不可能
+        #
+        # ⚠️ 第 3 列是长句子，必须左对齐（2026-12-23）
+        #    _style_small_table 的默认是「首列居中、其余右对齐」，
+        #    那是给全数字小表用的。这里第 3 列是「价键都不满足，这种分子不存在」
+        #    这种长句，右对齐会让句尾贴在最右边、句首悬空，读起来很别扭。
+        self.rdbe_prune_table = QTableWidget(0, 3)
+        self.rdbe_prune_table.setHorizontalHeaderLabels(
+            ["剔除原因", "个数", "为什么这样判"])
+        self._style_small_table(
+            self.rdbe_prune_table, [150, 64, 372],
+            aligns=[Qt.AlignLeft | Qt.AlignVCenter,
+                    Qt.AlignRight | Qt.AlignVCenter,
+                    Qt.AlignLeft | Qt.AlignVCenter])
+        lr.addWidget(self.rdbe_prune_table)
+
+        # ── 第二块：脂质双键解码 ──
+        self.rdbe_lipid_lbl = QLabel("② 脂质双键数解码")
+        self.rdbe_lipid_lbl.setObjectName("subTitle")
+        lr.addWidget(self.rdbe_lipid_lbl)
+
+        self.rdbe_lipid_note = QLabel("")
+        self.rdbe_lipid_note.setObjectName("hint")
+        self.rdbe_lipid_note.setWordWrap(True)
+        lr.addWidget(self.rdbe_lipid_note)
+
+        # 6 列：候选名次 / 分子式 / 脂质 / RDBE / 减骨架 / 链双键
+        #
+        # ⚠️ 这个表混合了文字列和数字列，不能走默认的「全右对齐」（2026-12-23）
+        #    分子式、`PC 34:1` 都是文字，右对齐会让左边参差；
+        #    名次/数字居中，一眼能竖着扫下来比大小。
+        self.rdbe_lipid_table = QTableWidget(0, 6)
+        self.rdbe_lipid_table.setHorizontalHeaderLabels(
+            ["名次", "分子式", "识别为", "RDBE", "减骨架", "链双键数"])
+        self._style_small_table(
+            self.rdbe_lipid_table, [48, 108, 108, 56, 64, 88],
+            aligns=[Qt.AlignCenter,
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    Qt.AlignCenter,
+                    Qt.AlignCenter,
+                    Qt.AlignCenter])
+        lr.addWidget(self.rdbe_lipid_table)
+
+        # ── 第三块：Top1 拆解（沿用原来的详细解析）──
+        self.rdbe_break_lbl = QLabel("③ Top1 的不饱和度拆解")
+        self.rdbe_break_lbl.setObjectName("subTitle")
+        lr.addWidget(self.rdbe_break_lbl)
+
+        self.rdbe_detail = QTextEdit()
+        self.rdbe_detail.setReadOnly(True)
+        self.rdbe_detail.setObjectName("monoBox")
+        lr.addWidget(self.rdbe_detail, 1)
+
+        self.tabs.addTab(t_rdbe, "RDBE")
+        # 空态：还没分析时这一页也要有话说，不能三块都空着
+        self._clear_rdbe()
+        self.rdbe_intro.setText(
+            "这一页做两件事：① 用 RDBE 把物理上不成立的分子式剔掉；"
+            "② 在能识别骨架时（磷脂、甘油酯、脂肪酸）反推链上双键数。"
+            "分析一个峰之后这里会有内容。")
+
+        # --- Tab 3 同位素 ---
+        t2 = QWidget()
+        l2 = QVBoxLayout(t2)
+        l2.setContentsMargins(10, 10, 10, 10)
+        l2.setSpacing(8)
+        self.iso_title = QLabel("同位素实测 vs 理论")
+        self.iso_title.setObjectName("cardTitle")
+        l2.addWidget(self.iso_title)
+        self.iso_bar = IsotopeBar()
+        l2.addWidget(self.iso_bar)
+
+        # 🚨 从 QTextEdit 改成真表格（2026-12-23 泰哥截图「看起来怪怪的」）
+        # ------------------------------------------------------------------
+        # 原来这里是把数字用 `f"{'标记':<8}{'实测 m/z':>13}..."` 这种
+        # **空格补位**拼成一段等宽文本塞进 QTextEdit。问题：
+        #   ① 中文字符在等宽字体里仍占 2 个英文字符宽，`标注` 和
+        #      `实测 m/z` 的宽度预算完全不一样，第二行就歪了；
+        #   ② QTextEdit 里没法选中单列、没法排序、没法对齐；
+        #   ③ 截图里看到的「实测 m/z」和下面的数字差半个字，
+        #      就是补位算错的结果。
+        #
+        # 现在改成两张 QTableWidget：
+        #   上表「实测同位素」—— 标记 / m/z / 相对强度 / ppm 偏差
+        #   下表「理论 vs 实测」—— 标记 / 理论强度 / 实测 / 倍数
+        # 数字列统一右对齐，标记列居中，表头同对齐，行列都是真控件对齐。
+        self.iso_lbl_obs = QLabel("实测同位素")
+        self.iso_lbl_obs.setObjectName("subTitle")
+        l2.addWidget(self.iso_lbl_obs)
+
+        self.iso_obs_note = QLabel("")
+        self.iso_obs_note.setObjectName("hint")
+        l2.addWidget(self.iso_obs_note)
+
+        self.iso_obs_table = QTableWidget(0, 4)
+        self.iso_obs_table.setHorizontalHeaderLabels(
+            ["标记", "实测 m/z", "相对强度", "ppm 偏差"])
+        self._style_small_table(self.iso_obs_table, [56, 104, 96, 88])
+        l2.addWidget(self.iso_obs_table)
+
+        self.iso_lbl_theo = QLabel("理论同位素")
+        self.iso_lbl_theo.setObjectName("subTitle")
+        l2.addWidget(self.iso_lbl_theo)
+
+        self.iso_theo_table = QTableWidget(0, 4)
+        self.iso_theo_table.setHorizontalHeaderLabels(
+            ["标记", "理论强度", "实测", "实测/理论"])
+        self._style_small_table(self.iso_theo_table, [56, 96, 88, 96])
+        l2.addWidget(self.iso_theo_table)
+
+        # 结论行（✓ 吻合 / ⚠ 对不上）单独一个 QLabel，不再混在文本里
+        self.iso_verdict = QLabel("")
+        self.iso_verdict.setObjectName("verdict")
+        self.iso_verdict.setWordWrap(True)
+        l2.addWidget(self.iso_verdict)
+        l2.addStretch(1)
+        self.tabs.addTab(t2, "同位素")
+
+        # --- Tab 3 二级谱 ---
+        t3 = QWidget()
+        l3 = QVBoxLayout(t3)
+        l3.setContentsMargins(10, 10, 10, 10)
+        l3.setSpacing(8)
+        self.ms2_title = QLabel("二级谱")
+        self.ms2_title.setObjectName("cardTitle")
+        l3.addWidget(self.ms2_title)
+
+        # 谱图（自绘棒状图）—— 表格在下面，图和表配合：
+        # 图看整体匹配情况，表看具体数值
+        self.ms2_plot = SpectrumPlot()
+        l3.addWidget(self.ms2_plot)
+
+        # 五列：m/z / 强度 / 解释（含子式）/ 中性丢失 / 角色
+        # 2026-12-22 泰哥要求：
+        #   ① 整张谱都列出来（母离子凭什么不能出现？说清角色就行）
+        #   ② 每个碎片写出对应分子式
+        self.ms2_table = QTableWidget(0, 5)
+        self.ms2_table.setHorizontalHeaderLabels(
+            ["m/z", "相对强度", "解释（碎片离子式）", "中性丢失", "这个峰是什么"])
+        self.ms2_table.verticalHeader().setVisible(False)
+        self.ms2_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.ms2_table.setAlternatingRowColors(True)
+        self.ms2_table.setShowGrid(False)
+        mh = self.ms2_table.horizontalHeader()
+        mh.setSectionResizeMode(0, QHeaderView.Fixed)
+        mh.setSectionResizeMode(1, QHeaderView.Fixed)
+        mh.setSectionResizeMode(2, QHeaderView.Fixed)
+        mh.setSectionResizeMode(3, QHeaderView.Fixed)
+        mh.setSectionResizeMode(4, QHeaderView.Stretch)
+        self.ms2_table.setColumnWidth(0, 92)
+        self.ms2_table.setColumnWidth(1, 82)
+        self.ms2_table.setColumnWidth(2, 132)
+        self.ms2_table.setColumnWidth(3, 110)
+        # 5 列表头全部显式指定 —— 不指定就是居中，和内容左对齐打架
+        self._set_col_aligns(self.ms2_table, [
+            Qt.AlignRight | Qt.AlignVCenter,             # 0  m/z
+            Qt.AlignRight | Qt.AlignVCenter,             # 1  相对强度
+            Qt.AlignCenter,                              # 2  解释
+            Qt.AlignCenter,                              # 3  中性丢失
+            Qt.AlignLeft | Qt.AlignVCenter,              # 4  这个峰是什么
+        ])
+        l3.addWidget(self.ms2_table, 1)
+        self.tabs.addTab(t3, "二级谱")
+
+        # --- Tab 4 加合物 ---
+        t4 = QWidget()
+        l4 = QVBoxLayout(t4)
+        l4.setContentsMargins(10, 10, 10, 10)
+        l4.setSpacing(8)
+        hint4 = QLabel(
+            "换个加合物假设，中性质量和候选式会完全不同。"
+            "如果当前结果的依据对不上，先来这里看看是不是加合物选错了。"
+        )
+        hint4.setObjectName("hint")
+        hint4.setWordWrap(True)
+        l4.addWidget(hint4)
+        self.adduct_table = QTableWidget(0, 5)
+        self.adduct_table.setHorizontalHeaderLabels(
+            ["加合物", "中性质量", "候选数", "Top1", "说明"]
+        )
+        self.adduct_table.verticalHeader().setVisible(False)
+        self.adduct_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.adduct_table.setAlternatingRowColors(True)
+        self.adduct_table.setShowGrid(False)
+        ah = self.adduct_table.horizontalHeader()
+        ah.setSectionResizeMode(0, QHeaderView.Fixed)
+        self.adduct_table.setColumnWidth(0, 120)
+        ah.setSectionResizeMode(1, QHeaderView.Fixed)
+        self.adduct_table.setColumnWidth(1, 110)
+        ah.setSectionResizeMode(2, QHeaderView.Fixed)
+        self.adduct_table.setColumnWidth(2, 80)
+        ah.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.adduct_table.setColumnWidth(3, 170)
+        ah.setSectionResizeMode(4, QHeaderView.Stretch)
+        l4.addWidget(self.adduct_table, 1)
+        self.tabs.addTab(t4, "加合物假设")
+
+        # --- Tab 5 原始输出 ---
+        t5 = QWidget()
+        l5 = QVBoxLayout(t5)
+        l5.setContentsMargins(10, 10, 10, 10)
+        self.raw_out = QTextEdit()
+        self.raw_out.setReadOnly(True)
+        self.raw_out.setObjectName("monoBox")
+        l5.addWidget(self.raw_out)
+        self.tabs.addTab(t5, "完整报告")
+
+        v.addWidget(self.tabs)
+        return wrap
+
+    def _apply_style(self):
+        self.setStyleSheet(f"""
+            QMainWindow, QWidget {{ background: {BG}; color: {TEXT};
+                                    font-family: "{FONT_UI}"; font-size: 9pt; }}
+            /* ⚠️ 上面那条 QWidget 会把背景刷到每一个 QLabel 上，
+               结果卡片里的文字下面出现一条条浅灰底纹。
+               QLabel 必须显式透明，卡片底色才透得上来。
+               （rel_badge 自带内联样式，不受影响） */
+            QLabel {{ background: transparent; }}
+            #topbar {{ background: {CARD}; border-bottom: 1px solid {BORDER}; }}
+            #appTitle {{ font-size: 13pt; font-weight: 700; color: {TEXT}; }}
+            #appSub {{ font-size: 9.5pt; font-weight: 400; color: {MUTED}; }}
+            #leftPane {{ background: {BG}; }}
+
+            QLineEdit#mzEdit {{
+                font-family: "{FONT_MONO}"; font-size: 12pt; font-weight: 600;
+                padding: 5px 8px; border: 1px solid {BORDER}; border-radius: 6px;
+                background: #fff; color: {TEXT};
+            }}
+            QLineEdit#mzEdit:focus {{ border: 1.5px solid {PRIMARY}; }}
+
+            QPushButton#goBtn {{
+                background: {PRIMARY}; color: #fff; border: none; border-radius: 6px;
+                padding: 7px 26px; font-weight: 600;
+            }}
+            QPushButton#goBtn:hover {{ background: {PRIMARY_D}; }}
+            QPushButton#goBtn:disabled {{ background: #cbd5e1; color: #f8fafc; }}
+
+            QPushButton#ghostBtn {{
+                background: #fff; color: {TEXT}; border: 1px solid {BORDER};
+                border-radius: 6px; padding: 6px 14px;
+            }}
+            QPushButton#ghostBtn:hover {{ border-color: {PRIMARY}; color: {PRIMARY}; }}
+            QPushButton#ghostBtn:disabled {{ color: #94a3b8; border-color: {BORDER}; }}
+
+            QToolButton#clearBtn {{
+                border: none; color: {MUTED}; font-size: 10pt; padding: 2px 6px;
+            }}
+            QToolButton#clearBtn:hover {{ color: {C_LOW}; }}
+
+            #fileLabel {{ color: {MUTED}; font-size: 9pt; }}
+            #status {{ background: {CARD}; border-top: 1px solid {BORDER};
+                       color: {MUTED}; padding: 6px 18px; font-size: 8.5pt; }}
+
+            #conclCard {{ background: {CARD}; border: 1px solid {BORDER};
+                          border-radius: 10px; }}
+            #card {{ background: {CARD}; border: 1px solid {BORDER};
+                     border-radius: 10px; }}
+            #cardTitle {{ font-weight: 700; color: {MUTED}; font-size: 8.5pt; }}
+
+            #relBadge {{ border-radius: 9px; padding: 3px 14px;
+                         font-weight: 700; font-size: 8.5pt; }}
+
+            #topFormula {{ font-family: "{FONT_MONO}"; font-size: 25pt;
+                           font-weight: 700; color: {TEXT}; }}
+            #topConf {{ color: {MUTED}; font-size: 9pt; }}
+            #relNote {{ color: {MUTED}; font-size: 8.5pt; }}
+            #evidBody {{ color: {TEXT}; font-size: 9pt; }}
+            #evidGroup {{ color: {PRIMARY}; font-size: 8pt; font-weight: 700;
+                          letter-spacing: 0.5px; padding-top: 2px; }}
+            #evidKey {{ color: {MUTED}; font-size: 8.5pt; }}
+            #evidVal {{ color: {TEXT}; font-size: 9pt; }}
+            #hint {{ color: {MUTED}; font-size: 8.5pt; }}
+            #compTitle {{ color: {TEXT}; font-size: 9pt; font-weight: 700;
+                          padding: 4px 2px 2px 2px; }}
+            /* 同位素 Tab 的小标题（实测同位素 / 理论同位素）—— 比 cardTitle
+               低一级，用深色而不是灰色，因为它们是表格的标题不是分区标签 */
+            #subTitle {{ color: {TEXT}; font-size: 9pt; font-weight: 700;
+                         padding: 6px 0 2px 0; }}
+            /* 结论行：✓ 吻合 / ⚠ 对不上，颜色在代码里按情况设 */
+            #verdict {{ font-size: 9pt; padding: 8px 2px 2px 2px; }}
+
+            #warnBox {{ background: #fffbeb; border: 1px solid #fcd34d;
+                        border-radius: 10px; }}
+            #warnTitle {{ font-weight: 700; color: #92400e; font-size: 8.5pt; }}
+            #warnBody {{ color: #78350f; font-size: 8.5pt; }}
+
+            QTabWidget::pane {{ background: {CARD}; border: 1px solid {BORDER};
+                                border-radius: 10px; top: -1px; }}
+            QTabBar::tab {{ background: transparent; color: {MUTED};
+                            padding: 8px 16px; font-size: 9pt;
+                            border-bottom: 2px solid transparent; }}
+            QTabBar::tab:selected {{ color: {PRIMARY}; font-weight: 700;
+                                     border-bottom: 2px solid {PRIMARY}; }}
+            QTabBar::tab:hover {{ color: {TEXT}; }}
+
+            QTableWidget {{ background: {CARD}; border: none; font-size: 9pt;
+                            alternate-background-color: #f8fafc; }}
+            QTableWidget::item {{ padding: 5px 6px; }}
+            QTableWidget::item:selected {{ background: #dbeafe; color: {TEXT}; }}
+            QHeaderView::section {{ background: #f8fafc; color: {MUTED};
+                                    border: none; border-bottom: 1px solid {BORDER};
+                                    padding: 7px 6px; font-weight: 600;
+                                    font-size: 8.5pt; }}
+
+            QComboBox {{ background: #fff; border: 1px solid {BORDER};
+                         border-radius: 5px; padding: 5px 8px; }}
+            QComboBox:hover {{ border-color: {PRIMARY}; }}
+            QComboBox QAbstractItemView {{ background: #fff; border: 1px solid {BORDER};
+                                            selection-background-color: #dbeafe;
+                                            selection-color: {TEXT}; }}
+
+            QRadioButton {{ spacing: 6px; }}
+            QRadioButton::indicator {{ width: 14px; height: 14px; }}
+
+            QTextEdit#monoBox {{ background: {CARD}; border: 1px solid {BORDER};
+                                 border-radius: 8px; font-family: "{FONT_MONO}";
+                                 font-size: 9pt; padding: 10px; }}
+
+            QSplitter::handle {{ background: transparent; width: 2px; }}
+        """)
+
+    # ---------------- 事件 ----------------
+    def _on_polarity_changed(self):
+        pol = "POS" if self.rb_pos.isChecked() else "NEG"
+        self.adduct_box.clear()
+        for name, desc in solver.ADDUCT_CHOICES[pol]:
+            self.adduct_box.addItem(name)
+            self.adduct_box.setItemData(
+                self.adduct_box.count() - 1, desc, Qt.ToolTipRole
+            )
+        self.adduct_box.setCurrentText(solver.DEFAULT_ADDUCT[pol])
+
+    def _on_pick_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择质谱数据文件", "",
+            "质谱数据 (*.raw *.mzXML *.mzxml *.mzML *.mzml *.wiff);;所有文件 (*)",
+        )
+        if not path:
+            return
+        self.file_path = path
+        name = os.path.basename(path)
+        self.file_label.setText(name if len(name) <= 32 else name[:29] + "…")
+        self.file_label.setToolTip(path)
+        self.clear_btn.show()
+        self._warm_index(path)
+
+    def _on_clear_file(self):
+        self.file_path = ""
+        self.file_label.setText("未选文件（只按质量推断）")
+        self.file_label.setToolTip("")
+        self.clear_btn.hide()
+        self._set_status("已清除文件。现在只用 m/z 推断 —— 质量大的话结果很不靠谱。")
+
+    def _warm_index(self, path):
+        if self.warmer and self.warmer.isRunning():
+            return
+        self._set_status(f"正在读取文件索引…（首次需几秒）")
+        self.warmer = IndexWarmer(path)
+        self.warmer.ready.connect(self._on_index_ready)
+        self.warmer.failed.connect(
+            lambda e: self._set_status(f"文件读取失败：{e}")
+        )
+        self.warmer.start()
+
+    def _on_index_ready(self, n):
+        self._set_status(f"文件已就绪（{n} 张 MS1 谱已载入）。输入 m/z 后按回车。")
+
+    def _on_analyze(self):
+        if self.worker and self.worker.isRunning():
+            return
+        raw = self.mz_edit.text().strip()
+        if not raw:
+            self._set_status("先输入一个 m/z。")
+            self.mz_edit.setFocus()
+            return
+        try:
+            mz = float(raw)
+        except ValueError:
+            self._set_status(f"m/z 只能填数字，收到的是「{raw}」")
+            self.mz_edit.setFocus()
+            return
+        if not (30 <= mz <= 3000):
+            self._set_status(f"m/z {mz} 超出合理范围（30–3000），请确认。")
+            return
+
+        pol = "POS" if self.rb_pos.isChecked() else "NEG"
+        adduct = self.adduct_box.currentText()
+        ppm = float(self.ppm_box.currentText())
+
+        self.go_btn.setEnabled(False)
+        self.go_btn.setText("分析中…")
+        self._set_status(
+            f"正在分析 m/z {mz:.4f}（{pol}，{adduct}）…"
+            + ("首次分析需要建立碎片索引，可能十几秒。" if self.file_path else "")
+        )
+
+        self.worker = AnalyzeWorker(mz, self.file_path, pol, adduct, ppm)
+        self.worker.done.connect(self._on_result)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.start()
+
+    def _on_failed(self, tb):
+        self.go_btn.setEnabled(True)
+        self.go_btn.setText("分析")
+        self._set_status("分析出错，详见「完整报告」。")
+        self.raw_out.setPlainText(tb)
+
+    def _on_copy(self):
+        if not self.result:
+            return
+        QApplication.clipboard().setText(solver.format_result(self.result))
+        self._set_status("完整报告已复制到剪贴板。")
+
+    @staticmethod
+    def _compound_tip(names):
+        """第 7 列 tooltip：完整候选列表 + 数据来源 + 排序依据 + 免责。
+
+        2026-12-23 抽成独立方法，因为「类别」和「无类别」两条分支
+        要共用同一段说明，写两遍必然改漏一处。
+        """
+        meta = compound_name.meta()
+        tip = ["同一分子式的候选化合物（越靠前越常见）：", ""]
+        for i, n in enumerate(names, 1):
+            show = compound_name.display_name(n)
+            line = f"{i}. {show}"
+            # 脂质双名：显示缩写，同时把 IUPAC 名缩进附在下一行，
+            # 免得用户以为我们只认识缩写、不知道具体结构
+            if show != n["name"]:
+                line += f"\n      （{n['name']}）"
+            if n.get("class"):
+                line += f"　[{n['class']}]"
+            if n.get("kegg"):
+                line += f"　{n['kegg']}"
+            if n.get("src") == "LM":
+                line += "　LIPID MAPS"
+            tip.append(line)
+        # 数据来源与许可（必填，CC BY 4.0 的署名义务）
+        # ⚠️ 这里写的是「本库由哪些数据源构成」，不是「当前这条来自哪里」。
+        #    所以亮氨酸的 tooltip 里也会出现 LIPID MAPS —— 那是对的，
+        #    因为库确实拼接了它。单个条目来自哪个库，看条目末尾的
+        #    `LIPID MAPS` 标记（只有脂质条目才有）。
+        tip += ["", "数据来源与许可："]
+        tip.append(f"  · {meta.get('_source', 'ChEBI')}")
+        tip.append(f"      {meta.get('_license', 'CC BY 4.0')}")
+        if meta.get("_source_lipid"):
+            tip.append(f"  · {meta['_source_lipid']}（脂类条目）")
+            tip.append(f"      {meta.get('_license_lipid', 'CC BY 4.0')}")
+        tip.append(f"库规模：{meta.get('n_formula', 0)} 个分子式")
+        tip += ["",
+                "排序依据：",
+                "  通用代谢物 ① 名字是否像俗名（不是 IUPAC 系统名）",
+                "            ② 是否被 KEGG 收录（= 真实生物分子）",
+                "            ③ KEGG 编号（越小越基础）",
+                "            ④ EBI 校对星级",
+                "  脂质类     ① 头部基团常见度（PC/PE/TG/ST 优先）",
+                "            ② 氧化修饰少的优先",
+                "            ③ 总碳数在 30~52（哺乳动物主峰区间）优先",
+                "",
+                "⚠ 这些只是「质量相同的常见物质」，",
+                "MS1 和 MS2 都无法区分同分异构体，需要标准品比对。",
+                "脂质的 sn 位置异构（PC 16:0/18:1 vs PC 18:0/16:1）",
+                "在质量上完全相同，只能靠 MS3 或标准品区分。"]
+        return "\n".join(tip)
+
+    @staticmethod
+    def _set_col_aligns(tb, aligns):
+        """给表格逐列统一「表头」和「单元格」的对齐方式。
+
+        🚨 这才是表头/内容对不齐的真正原因（2026-12-23 泰哥第二次反馈）
+        ------------------------------------------------------------------
+        **QTableWidget 的表头默认是居中对齐**（Qt 的默认行为），
+        而单元格文本默认是左对齐。所以只要不给某一列显式设表头对齐，
+        这一列就是「表头在正中、内容在左边」—— 5 列里 3 列这样，
+        整张表看着就是错落的，怎么调列宽都没用。
+
+        第一次修的时候我只给「质量偏差 / 置信度 / 碎片吻合」和
+        「# / RDBE」设了，**忘了名称、中文名、类别、其他名称、来源这 5 列**，
+        它们全走默认居中 —— 截图里就是这个样子。
+
+        现在改成：**每一列都必须显式指定**，一个不漏。
+        aligns 是长度等于列数的列表，每项是 Qt.Align* 组合。
+
+        同时设两头（表头 + 单元格），保证同一列里的文字是同一条基准线：
+          - 文字列（名称/中文名/类别）→ 左对齐，最自然
+          - 数字列（ppm/强度/置信度）→ 右对齐，小数点对齐才好比大小
+          - 编号/标记列（#/RDBE/M）→ 居中，短且对称
+        """
+        for col, al in enumerate(aligns):
+            hi = tb.horizontalHeaderItem(col)
+            if hi is not None:
+                hi.setTextAlignment(al)
+        # 单元格对齐在填数据时逐格设（因为有些格要特殊处理颜色），
+        # 这里只把「默认对齐」记在表上，填表函数统一读它。
+        tb._col_aligns = aligns
+
+    @staticmethod
+    def _apply_col_aligns(tb):
+        """按 `_col_aligns` 把表里所有已填充的格子统一对齐。
+
+        为什么不在填表时逐格设：漏写一处就是那一列歪掉，而且很难发现。
+        填完一次性覆盖，保证「表头对齐 == 内容对齐」这个不变量。
+        """
+        aligns = getattr(tb, "_col_aligns", None)
+        if not aligns:
+            return
+        for r in range(tb.rowCount()):
+            for c, al in enumerate(aligns):
+                it = tb.item(r, c)
+                if it is not None and c < len(aligns):
+                    it.setTextAlignment(al)
+
+    @staticmethod
+    def _style_small_table(tb, widths, aligns=None):
+        """给「同位素」Tab 里的小表统一外观。
+
+        这些小表行数很少（同位素最多 M~M+4 五行），所以：
+        - 不给滚动条、不显示竖表头，高度正好放下内容
+        - 列宽全部**定死**，并把表格总宽也定死 → 表格靠左，右侧留白
+
+        🚨 最后一列不能用 Stretch（2026-12-23 实测）
+        ------------------------------------------
+        第一版让最后一列 Stretch「吃掉剩余宽度」，结果「ppm 偏差」这一列
+        被拉到 382px、理论表的「实测/理论」被拉到 602px —— 数字右对齐，
+        于是数字跑到表格最右边，和前面的列隔着几十个字符的空白，
+        看起来像两截断开的表。**表格该按内容宽，不该撑满容器。**
+
+        aligns（可选）：逐列对齐方式。不传时默认「首列居中、其余右对齐」，
+        这是给全数字小表用的。RDBE 的剔除表第 3 列是长句话，
+        右对齐会读得很别扭，所以它传自己的 aligns。
+        """
+        tb.verticalHeader().setVisible(False)
+        tb.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tb.setSelectionMode(QAbstractItemView.NoSelection)
+        tb.setShowGrid(False)
+        tb.setAlternatingRowColors(True)
+        tb.setFocusPolicy(Qt.NoFocus)
+        tb.verticalHeader().setDefaultSectionSize(24)
+        tb.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        tb.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        hh = tb.horizontalHeader()
+        hh.setHighlightSections(False)
+        total = 0
+        for i, w in enumerate(widths):
+            hh.setSectionResizeMode(i, QHeaderView.Fixed)
+            tb.setColumnWidth(i, w)
+            total += w
+        # 把表的总宽锁死，右边自然留白 —— 不再靠 Stretch 撑满
+        tb.setMaximumWidth(total + 2 * tb.frameWidth() + 2)
+        # 表头 + 单元格对齐走同一套（标记居中、数字右对齐）
+        if aligns is None:
+            aligns = [Qt.AlignCenter] + [Qt.AlignRight | Qt.AlignVCenter] * (len(widths) - 1)
+        MainWindow._set_col_aligns(tb, aligns)
+
+    def _fit_small_table(self, tb):
+        """把小表高度压到正好放下所有行，避免它吃掉下面一堆空白。
+
+        ⚠️ 表头在 widget 还没 show 时 height() 返回 0（还没做布局），
+        所以这里取 max(实际, 28) 兜底，否则首次填表会少算一整行表头，
+        最后一行的文字被切掉一半。
+        """
+        n = tb.rowCount()
+        head_h = max(tb.horizontalHeader().height(), 28)
+        h = head_h
+        h += tb.verticalHeader().defaultSectionSize() * max(n, 1)
+        h += 2 * tb.frameWidth() + 2
+        tb.setFixedHeight(h)
+
+    def _fit_comp_table(self, n_rows):
+        """让下方化合物表正好放下 n 行，剩下的高度全给主表。
+
+        🚨 为什么要算（2026-12-23，布局试了四版）
+        --------------------------------------
+        QTableWidget 的 sizeHint 是常量、与行数无关。所以「按内容自动变高」
+        必须自己算：表头高 + n 行 × 行高 + 边框。
+
+        但**只设 comp_table 的高度不够** —— splitter 会按自己的比例分配。
+        所以这里同时调 splitter.setSizes()，把「下方表需要的高度」和
+        「剩下的全给主表」写死。这是唯一在四个方案里稳定的做法。
+
+        ⚠️ setSizes 在 widget 还没显示时调用会被布局覆盖，
+           所以窗口 show 之前那次调用是「尽力而为」，show 之后
+           （_on_result 时）那次才真正生效。
+        """
+        h = self.comp_table.horizontalHeader().height()
+        h += self.comp_table.verticalHeader().defaultSectionSize() * max(n_rows, 1)
+        h += 2 * self.comp_table.frameWidth() + 6
+        self.comp_table.setFixedHeight(h)
+        # 给标题行留 32px（"可能的化合物 · C9H11NO3 · 共 5 个" 那一行）
+        want_bottom = h + 32
+        sp = getattr(self, "_cand_split", None)
+        if sp is not None and sp.height() > want_bottom + 120:
+            sp.setSizes([sp.height() - want_bottom, want_bottom])
+
+    def _on_candidate_selected(self):
+        if self._filling_table or not self.result:
+            return
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        idx = rows[0].row()
+        cands = self.result.get("candidates") or []
+        if 0 <= idx < len(cands):
+            self._render_isotope_for(cands[idx])
+            self._render_ms2_for(cands[idx])
+            self._render_compounds_for(cands[idx])
+            # RDBE 页只有第 ③ 块跟行（前两块是全局的，见 _render_rdbe）
+            self._render_rdbe_break(cands[idx])
+
+    def _render_compounds_for(self, cand):
+        """把「这个分子式对应的全部候选化合物」列在下面的表里。
+
+        🚨 为什么要有这张表（2026-12-23 泰哥指出）
+        ---------------------------------------
+        主表第 7 列只能写 `【氨基酸】 L-tyrosine 等 5 个` —— 460px 只放得下
+        第一个名字，剩下 4 个藏在 tooltip 里。等于「说有 5 个，只给你看 1 个」。
+        现在全部摊开成表，一眼看完。
+
+        列的含义：
+          名称     —— 显示名（脂质优先显示 `PC 34:1` 这类缩写）
+          类别     —— 化合物类别，脂质会标出具体子类
+          其他名称 —— 同一物质的另一种写法（脂质的 IUPAC 名、
+                      编码式原形）。没有就留空。
+          来源     —— ChEBI / LIPID MAPS，即这条记录由哪个库给出
+
+        ⚠️ 表里必须说清「这些只是同分子式的可能性，MS1 分不开」——
+           所以标题上写了「同一分子式，质量完全相同」。
+        """
+        formula = cand.get("formula") or ""
+        names = compound_name.lookup(formula, limit=5)
+        self.comp_table.setRowCount(0)
+
+        if not names:
+            self.comp_title.setText(f"可能的化合物　·　{formula}　（库里未收录这个分子式）")
+            self.comp_table.setRowCount(1)
+            it = QTableWidgetItem("—")
+            it.setForeground(QColor(MUTED))
+            self.comp_table.setItem(0, 0, it)
+            it1 = QTableWidgetItem(
+                "不在我们收录的分子式里。不代表它不存在 —— "
+                "可能是冷门天然产物、药物、或非生物来源的化合物。")
+            it1.setForeground(QColor(MUTED))
+            self.comp_table.setItem(0, 1, it1)
+            for c in range(2, 6):
+                self.comp_table.setItem(0, c, QTableWidgetItem(""))
+            self.comp_table.setSpan(0, 1, 1, 5)
+            self._fit_comp_table(1)
+            return
+
+        cls_list = compound_name.classes_of(formula)
+        n_lm = sum(1 for n in names if n.get("src") == "LM")
+        n_zh = sum(1 for n in names if compound_name.zh_name(n))
+        head = f"可能的化合物　·　{formula}　·　共 {len(names)} 个"
+        if cls_list:
+            head += "　·　" + "、".join(cls_list[:3])
+        if n_lm:
+            head += f"　·　其中 {n_lm} 个来自 LIPID MAPS"
+        # 有多少个有中文名，标题上说明 —— 否则用户看到一片「—」会以为坏了
+        if n_zh:
+            head += f"　·　{n_zh}/{len(names)} 个有中文名"
+        self.comp_title.setText(head)
+        # 完整的一句放在 tooltip：标题栏本来就窄，塞太多会挤掉重要信息。
+        # 鼠标停一下能看到「中文名是哪来的、为什么有的没有」。
+        self.comp_title.setToolTip(
+            f"中文名来源：人工核对 {len(compound_name._load_zh())} 条核心代谢物"
+            f"（KEGG C00001–C00999 覆盖 92%），"
+            f"其余为 Wikidata 社区标签（CC0）。\n"
+            f"没有中文名的保持英文名 —— 不做机器翻译，"
+            f"因为翻出来的名字在任何中文文献里都查不到，反而误导。")
+
+        self.comp_table.setRowCount(len(names))
+        mono = QFont(FONT_MONO, 9)
+        for i, n in enumerate(names):
+            show = compound_name.display_name(n)
+            raw = n.get("name") or ""
+            alias = n.get("alias") or ""
+            zh = compound_name.zh_name(n)
+
+            it0 = QTableWidgetItem(str(i + 1))
+            it0.setTextAlignment(Qt.AlignCenter)
+            it0.setForeground(QColor(MUTED))
+            self.comp_table.setItem(i, 0, it0)
+
+            # 名称：脂质缩写用等宽字体，一眼和数据区分
+            it1 = QTableWidgetItem(show)
+            it1.setForeground(QColor(TEXT))
+            if n.get("src") == "LM" or show != raw:
+                it1.setFont(mono)
+            self.comp_table.setItem(i, 1, it1)
+
+            # ── 中文名 ──
+            # 没有就写「—」并说明原因，**不留空**。
+            # 空单元格看起来像「还没加载完」，一个「—」才明确是「没有」。
+            if zh:
+                it_zh = QTableWidgetItem(zh)
+                it_zh.setForeground(QColor(TEXT))
+                # 出处要分开说：人工核对过的可以直接信，
+                # Wikidata 社区标签繁简混杂、偶有张冠李戴，
+                # 两者可信度不是一回事，用户有权知道。
+                org = compound_name.zh_origin(n)
+                if org == "manual":
+                    it_zh.setToolTip(
+                        f"{zh}\n\n人工核对（本项目）——核心代谢物逐个校对过。")
+                    it_zh.setForeground(QColor(TEXT))
+                elif org == "fallback":
+                    it_zh.setToolTip(
+                        f"{zh}\n\n按 ChEBI 本体沿父类上溯得到，"
+                        f"仅在该父类与化合物为同一物质时才会补上。")
+                    it_zh.setForeground(QColor("#64748b"))
+                else:
+                    it_zh.setToolTip(
+                        f"{zh}\n\n来自 Wikidata（CC0）。\n"
+                        f"中文名由社区维护，与英文名并非严格一一对应，"
+                        f"仅作辅助理解，检索请用英文名。")
+                    it_zh.setForeground(QColor("#475569"))
+            else:
+                it_zh = QTableWidgetItem("—")
+                it_zh.setForeground(QColor("#cbd5e1"))
+                if n.get("src") == "LM":
+                    it_zh.setToolTip(
+                        "脂质条目来自 LIPID MAPS，没有 ChEBI 编号，"
+                        "所以查不到中文名。\n"
+                        "脂质的国际通用写法就是 `PC 34:1` 这种缩写，"
+                        "不需要中文。")
+                else:
+                    it_zh.setToolTip(
+                        "这个化合物既不在人工核对表里，"
+                        "Wikidata 上也没有中文标签。\n\n"
+                        "核心代谢物（KEGG C00001–C00999）我们人工核对了 92%，"
+                        "再往后的条目覆盖率就低了 ——\n"
+                        "我们不做机器翻译，因为翻出来的名字在任何中文文献里"
+                        "都查不到，反而误导。")
+            self.comp_table.setItem(i, 2, it_zh)
+
+            it2 = QTableWidgetItem(n.get("class") or "—")
+            it2.setForeground(QColor(TEXT if n.get("class") else MUTED))
+            self.comp_table.setItem(i, 3, it2)
+
+            # 其他名称：显示名之外的那个写法
+            other = raw if show != raw else (alias if alias and alias != show else "")
+            it3 = QTableWidgetItem(other or "—")
+            it3.setForeground(QColor(MUTED))
+            if other:
+                it3.setToolTip(other)
+            self.comp_table.setItem(i, 4, it3)
+
+            src = "LIPID MAPS" if n.get("src") == "LM" else "ChEBI"
+            it4 = QTableWidgetItem(src)
+            it4.setForeground(QColor(C_HIGH if n.get("src") == "LM" else MUTED))
+            # 精确编号放 tooltip：ChEBI ID / KEGG 编号都是溯源用的
+            ids = []
+            if n.get("id"):
+                ids.append(f"ChEBI:{n['id']}")
+            if n.get("kegg"):
+                ids.append(f"KEGG:{n['kegg']}")
+            if n.get("stars"):
+                ids.append(f"EBI 星级:{n['stars']}")
+            if zh:
+                org = compound_name.zh_origin(n)
+                tag = {"manual": "人工核对", "wikidata": "Wikidata(CC0)",
+                       "fallback": "ChEBI 父类回退"}.get(org, "Wikidata(CC0)")
+                ids.append(f"中文名: {tag}")
+            if ids:
+                it4.setToolTip("　".join(ids))
+            self.comp_table.setItem(i, 5, it4)
+
+        # 填完统一刷对齐（同主表）—— 保证表头与内容同一条基准线
+        self._apply_col_aligns(self.comp_table)
+
+        # 选中行 → 上面对应行（方便对照 ppm / RDBE）
+        self._fit_comp_table(len(names))
+        self._sync_comp_selection()
+
+    def _sync_comp_selection(self):
+        """化合物表默认选中第 1 行 —— 它就是「最可能的那个」。"""
+        if self.comp_table.rowCount() > 0:
+            self.comp_table.selectRow(0)
+
+    # ---------------- RDBE 页 ----------------
+    def _render_rdbe(self, res):
+        """整页渲染 RDBE Tab。三块：剔除账本 / 脂质解码 / Top1 拆解。
+
+        🚨 为什么这一页不跟候选行走（2026-12-23 泰哥定案）
+        ----------------------------------------------
+        这个 Tab 和同位素、二级谱不一样：那两页的内容是「某个分子式的」，
+        换一行就该换内容。而这里前两块是**全局**的：
+
+          ① 剔除账本 —— 整轮枚举扔掉了 N 个式子，跟选中哪一行无关。
+             跟行走的话，点第 3 名会看到一个只有一行的账本（甚至空），
+             用户会以为「RDBE 这次没剔东西」。
+          ② 脂质解码 —— 覆盖**所有**候选。因为 RDBE 分不出正确答案
+             （实测 PC 34:1 和 C38H81N9S3 的 RDBE 都是 3.0），
+             那它对每个候选都得给出「如果成立，链双键数是几」，
+             让用户自己拿去和 MS2/标准品比对。
+
+        只有第 ③ 块（拆解）是跟 Top1 走的，而且这里固定显示 Top1，
+        不跟随选中行 —— 标题里就写着「Top1 的」。
+        """
+        pruned = res.get("rdbe_pruned") or {}
+        decode = res.get("lipid_decode") or []
+        cands = res.get("candidates") or []
+
+        n_rdbe = pruned.get("rdbe_total", 0)
+        n_other = pruned.get("other_total", 0)
+
+        # ── 页面说明 ──
+        # 一句话交代定位，避免用户把它当「第四个独立证据」。
+        self.rdbe_intro.setText(
+            "这一页只做两件事：① 用 RDBE 把物理上不成立的分子式剔掉；"
+            "② 在能识别骨架时（磷脂、甘油酯、脂肪酸）反推链上双键数。"
+            "RDBE 是从分子式算出来的，不是独立测量 —— "
+            "它不能用来给候选排序（同质量的异构分子式 RDBE 常常完全相同）。"
+        )
+        fit_wrapped(self.rdbe_intro)
+
+        # ── ① 剔除账本 ──
+        self._fill_prune_table(pruned, res.get("n_candidates_total", 0))
+
+        # ── ② 脂质解码 ──
+        self._fill_lipid_table(decode)
+
+        # ── ③ 拆解：默认给 Top1，用户点哪行就换哪行 ──
+        if cands:
+            self._render_rdbe_break(cands[0])
+        else:
+            self.rdbe_break_lbl.setText("③ 不饱和度拆解")
+            self.rdbe_detail.setPlainText("还没有结果。")
+
+    def _render_rdbe_break(self, cand):
+        """渲染第 ③ 块「某条候选的不饱和度拆解」。
+
+        🚨 为什么这块要跟选中行走（2026-12-23 实测发现）
+        --------------------------------------------
+        前两块（剔除账本、脂质解码）是全局的，跟行走没意义。
+        但这一块不一样 —— 实测 m/z 760.5851 时 Top1 是 `C38H81N9S3`
+        （反正不是 PC），真正想要的 `PC 34:1` 排在第 2。
+        如果这条只钉死 Top1，用户点开第 2 名想看它的拆解就没地方看。
+
+        主表的 RDBE 列 tooltip 只能放 6 种拆分，完整的（环上界、
+        苯环条件推理、能直接排除什么）只有这里放得下。
+        所以：**点哪行给哪行**。
+        """
+        comp = cand.get("comp") or {}
+        f = cand.get("formula") or "?"
+        self.rdbe_break_lbl.setText(f"③ {f} 的不饱和度拆解")
+        if not comp:
+            self.rdbe_detail.setPlainText("这条候选没有可用元素组成。")
+            return
+        try:
+            txt = "\n".join(solver.rdbe_section_lines(cand))
+        except Exception as e:  # 单条数据坏了不该让整页空白
+            txt = f"（这一条解析失败：{e}）"
+        # 报告函数开头留了一个空行（给 format_result 拼接用），去掉
+        self.rdbe_detail.setPlainText(txt.lstrip("\n"))
+
+    def _fill_prune_table(self, pruned, n_total):
+        """填「剔除了哪些不合理的分子式」表。
+
+        🚨 两组必须分开说，不能加在一起报总数（2026-12-23）
+        ----------------------------------------------
+        RDBE 只负责其中三条（负数、非整数、超碳骨架）。氢碳比、氮规则
+        那些跟 RDBE 毫无关系。如果标题写「剔除了 722 个」，
+        用户就会以为 RDBE 剔了 722 个 —— 其中 8 个其实是别的规则的功劳。
+        所以标题里把两组数字摊开，表里也只列 RDBE 那几条，
+        其他规则用一句灰字带过。
+        """
+        items = pruned.get("rdbe_items") or []
+        others = pruned.get("other_items") or []
+        n_rdbe = pruned.get("rdbe_total", 0)
+        n_other = pruned.get("other_total", 0)
+
+        if n_rdbe == 0 and n_other == 0:
+            # 「一个都没剔」有两种情况，必须分清 ——
+            # ① 真的全都合法（候选很少，比如 C9H11NO3 那条路走的小质量）
+            # ② 枚举根本没跑起来（m/z 离谱、加合物选错）
+            # 都写「全部通过」会误导第二种情况。
+            if n_total:
+                self.rdbe_prune_note.setText(
+                    "这次枚举没有分子式被剔除 —— "
+                    "落在质量窗口内的组合全部通过了化学规则检查。")
+            else:
+                self.rdbe_prune_note.setText(
+                    "这次没有可用的候选式（没找到任何符合质量的元素组合），"
+                    "所以 RDBE 没有东西可剔。先检查 m/z 和加合物假设对不对。")
+            self.rdbe_prune_table.setRowCount(0)
+            self._fit_small_table(self.rdbe_prune_table)
+            self.rdbe_prune_note.setToolTip("")
+            return
+
+        # ⚠️ 「候选全被剔光」和「根本没找到质量匹配」要说不同的话
+        # （2026-12-23 实测：两种都会让 candidates 为空，但原因完全不一样）
+        if not n_total:
+            if pruned.get("grand_total"):
+                note = (f"所有落在质量窗口内的组合都被剔掉了 —— "
+                        f"其中 RDBE 剔 {n_rdbe} 个，其他规则剔 {n_other} 个。\n"
+                        f"这种情况下更可能是加合物选错了、或这个峰不是单分子离子"
+                        f"（源内碎裂/多聚体），而不是真的有这么个分子。")
+            else:
+                note = ("这个质量窗口里没有任何元素组合，"
+                        "所以 RDBE 没有东西可剔。先检查 m/z 和加合物假设。")
+            self.rdbe_prune_note.setText(note)
+            fit_wrapped(self.rdbe_prune_note)
+            self.rdbe_prune_table.setRowCount(0)
+            self._fit_small_table(self.rdbe_prune_table)
+            return
+
+        note = (f"RDBE 剔掉 {n_rdbe} 个，其他化学规则剔掉 {n_other} 个。"
+                f"下表只列 RDBE 负责的那几条 —— 别的规则不算它的功劳。")
+        if others:
+            names = "、".join(f"{o['reason']} {o['count']} 个" for o in others)
+            note += (f"\n其他规则剔掉的：{names}。"
+                    f"这些判据跟不饱和度无关，所以不列进下表。")
+        self.rdbe_prune_note.setText(note)
+        fit_wrapped(self.rdbe_prune_note)
+
+        self.rdbe_prune_table.setRowCount(len(items))
+        mono = QFont(FONT_MONO, 9)
+        for r, it in enumerate(items):
+            it0 = QTableWidgetItem(it["reason"])
+            it0.setForeground(QColor(TEXT))
+            self.rdbe_prune_table.setItem(r, 0, it0)
+
+            it1 = QTableWidgetItem(str(it["count"]))
+            it1.setFont(mono)
+            it1.setForeground(QColor(C_LOW) if it["count"] else QColor(MUTED))
+            self.rdbe_prune_table.setItem(r, 1, it1)
+
+            it2 = QTableWidgetItem(it.get("why") or "")
+            it2.setForeground(QColor(MUTED))
+            self.rdbe_prune_table.setItem(r, 2, it2)
+        self._apply_col_aligns(self.rdbe_prune_table)
+        self._fit_small_table(self.rdbe_prune_table)
+
+        # 账本比通过数还多的情形要解释一句 —— 否则用户会怀疑「剔得比留下的多」
+        if n_total and (n_rdbe + n_other) > n_total * 3:
+            self.rdbe_prune_note.setToolTip(
+                "剔除数比最终候选数多得多是正常的：\n"
+                "枚举时是「元素组合的笛卡尔积」，在收敛到质量窗口前后"
+                "会先试出大量组合，RDBE 在这些组合上就先把明显不成立的扔掉，\n"
+                "所以它的计数本来就远大于最后留下的候选数。"
+                "这不是「筛掉了很多合理答案」。")
+        else:
+            self.rdbe_prune_note.setToolTip("")
+
+    def _fill_lipid_table(self, decode):
+        """填「脂质双键数解码」表。
+
+        🚨 同一分子式出现多行是正常的（2026-12-23 实测）
+        --------------------------------------------
+        `C42H82NO8P` 在库里同时是 `PC 34:1` 和 `PE 37:1` —— 这是同分异构，
+        不是数据错误：42 个碳 82 个氢，按 PC 头基算是 34:1，按 PE 头基
+        算就是 37:1（PE 头基小，剩下的碳都归链）。
+        所以一个分子式可能给两行解码结果，用户自己按 MS2 判断哪个头基对。
+
+        验算不通过的行标橙 —— 那不是我们算错，就是库里那条标注有问题
+        （实测 LMSD 里 `C7H12NO8P` 被标成 `PE 37:0`，7 个碳撑不起 37 碳链）。
+        """
+        rows = []
+        for entry in decode:
+            for d in (entry.get("decodes") or []):
+                rows.append((entry.get("rank"), entry.get("formula"), d))
+
+        if not rows:
+            self.rdbe_lipid_note.setText(
+                "这次候选里没有能识别出固定骨架的脂质。\n"
+                "脂质解码需要库里有对应条目（LIPID MAPS 收录的磷脂/甘油酯/脂肪酸），"
+                "非脂质分子式没有可减的「骨架固定当量」，套不出双键数。")
+            fit_wrapped(self.rdbe_lipid_note)
+            self.rdbe_lipid_table.setRowCount(0)
+            self._fit_small_table(self.rdbe_lipid_table)
+            return
+
+        n_ok = sum(1 for _, _, d in rows if d.get("match"))
+        n_bad = len(rows) - n_ok
+        note = (f"{len(rows)} 条可解码，其中 {n_ok} 条与库里标注的双键数一致。"
+                f"算法：链双键数 = RDBE − 骨架固定占用的当量数。")
+        if n_bad:
+            note += f"\n有 {n_bad} 条对不上（标橙）—— 优先怀疑库里那条标注有问题。"
+        note += "\n想看某个分子式的完整拆解，回「候选式」页点那一行。"
+        self.rdbe_lipid_note.setText(note)
+        fit_wrapped(self.rdbe_lipid_note)
+        self.rdbe_lipid_note.setToolTip(
+            "骨架固定当量：PC/PE/PG/PA/PA/DG 占 2（甘油 + 2 个酯键）；\n"
+            "PI 占 3（多一个肌醇六元环）、PS 占 3（多一个丝氨酸羧基）；\n"
+            "TG 占 3；MG、游离脂肪酸占 1。\n"
+            "`O-` 前缀是醚键（plasmanyl，无羰基），固定当量再减 1；\n"
+            "`P-` 前缀是乙烯基醚（plasmenyl），那个 C=C 本来就该算进链双键，不增不减。\n\n"
+            "这套系数在库内 1669 条脂质上回测，1662 条一致 = 99.6%。")
+
+        self.rdbe_lipid_table.setRowCount(len(rows))
+        mono = QFont(FONT_MONO, 9)
+        prev_formula = None
+        for r, (rank, formula, d) in enumerate(rows):
+            ok = bool(d.get("match"))
+
+            # 名次：同一个分子式的第二条解码留空（2026-12-23 实测优化）
+            # 实测 C42H82NO8P 会出两行（PC 34:1 / PE 37:1），两个「2」
+            # 并排看着像重复行。第二行留空 + 画一道分隔，读起来是
+            # 「同一个式子的两种头基解释」。
+            if formula == prev_formula:
+                it0 = QTableWidgetItem("〃")
+                it0.setForeground(QColor("#cbd5e1"))
+                it0.setToolTip("同一分子式的另一种头基解释（同分异构）")
+            else:
+                it0 = QTableWidgetItem(str(rank) if rank else "—")
+                it0.setForeground(QColor(MUTED))
+            prev_formula = formula
+            self.rdbe_lipid_table.setItem(r, 0, it0)
+
+            it1 = QTableWidgetItem(formula or "—")
+            it1.setFont(mono)
+            it1.setForeground(QColor(TEXT))
+            self.rdbe_lipid_table.setItem(r, 1, it1)
+
+            # 识别为：`PC 34:1` + 头基中文名放 tooltip
+            alias = d.get("alias") or ""
+            it2 = QTableWidgetItem(alias or d.get("headgroup") or "—")
+            it2.setFont(mono)
+            it2.setForeground(QColor(TEXT if ok else C_MED))
+            it2.setToolTip(
+                f"{d.get('headgroup_cn') or ''}　"
+                f"骨架固定占用 {d.get('fixed_equivalents')} 个当量\n"
+                f"（{d.get('fixed_note') or ''}）\n\n"
+                f"链长按标注 {d.get('chain_carbon')} 碳。")
+            self.rdbe_lipid_table.setItem(r, 2, it2)
+
+            it3 = QTableWidgetItem(f"{d.get('rdbe')}")
+            it3.setFont(mono)
+            it3.setForeground(QColor(TEXT))
+            self.rdbe_lipid_table.setItem(r, 3, it3)
+
+            it4 = QTableWidgetItem(f"−{d.get('fixed_equivalents')}")
+            it4.setFont(mono)
+            it4.setForeground(QColor(MUTED))
+            self.rdbe_lipid_table.setItem(r, 4, it4)
+
+            # 链双键数：一致就写数字，不一致写「算出 vs 标注」
+            if ok:
+                it5 = QTableWidgetItem(f"{d.get('chain_dbe')}")
+                it5.setForeground(QColor(C_HIGH))
+                it5.setToolTip(
+                    f"✓ RDBE 验算通过：{d.get('rdbe')} − "
+                    f"{d.get('fixed_equivalents')} = {d.get('chain_dbe')}，"
+                    f"与库标注一致。\n这个双键数可以直接用。")
+            else:
+                it5 = QTableWidgetItem(
+                    f"{d.get('chain_dbe')} ≠ {d.get('lib_dbe')}")
+                it5.setForeground(QColor(C_MED))
+                it5.setToolTip(
+                    f"⚠ 与库标注不符：RDBE {d.get('rdbe')} − "
+                    f"{d.get('fixed_equivalents')} = {d.get('chain_dbe')}，"
+                    f"但库里标的是 {d.get('lib_dbe')}。\n"
+                    f"先怀疑库里那条标注有问题（LIPID MAPS 有已知脏数据），"
+                    f"但也可能是头基判断错了 —— 换个头基再算一次。")
+            it5.setFont(mono)
+            self.rdbe_lipid_table.setItem(r, 5, it5)
+
+        self._apply_col_aligns(self.rdbe_lipid_table)
+        self._fit_small_table(self.rdbe_lipid_table)
+
+    def _clear_rdbe(self):
+        """清空 RDBE 页（错误/空态时调用）。
+
+        ⚠️ 必须清 —— 不清的话上一次的账本会留在页面上，
+           用户会以为这次的枚举也剔了 714 个。
+
+        ⚠️ intro 文案不清空（2026-12-23 实测发现）
+        -------------------------------------
+        第一版连 intro 一起清，结果 m/z 超出范围（比如填 99999）时
+        整页只剩一个空标题 —— 那时候用户最需要知道的就是
+        「这一页本该显示什么、为什么现在没有」。
+        所以 intro 保留，只在表格区域说明「这次没剔」。
+        """
+        self.rdbe_prune_note.setText("")
+        self.rdbe_prune_table.setRowCount(0)
+        self._fit_small_table(self.rdbe_prune_table)
+        self.rdbe_lipid_note.setText("还没有候选式，未做脂质解码。")
+        self.rdbe_lipid_table.setRowCount(0)
+        self._fit_small_table(self.rdbe_lipid_table)
+        self.rdbe_break_lbl.setText("③ 不饱和度拆解")
+        self.rdbe_detail.setPlainText("还没有分析结果。")
+
+    # ---------------- 渲染 ----------------
+    def _on_result(self, res):
+        self.go_btn.setEnabled(True)
+        self.go_btn.setText("分析")
+        self.result = res
+
+        if res.get("error") and not res.get("candidates"):
+            self._set_status(f"没结果：{res['error']}")
+            # 同样要清掉空态的灰色内联样式
+            self.top_formula.setStyleSheet("")
+            self.top_formula.setText("—")
+            self.top_conf.setText("")
+            self.rel_badge.setText("无结果")
+            self.rel_badge.setStyleSheet(
+                f"background:{C_LOW_BG}; color:{C_LOW}; border-radius:9px;"
+                f" padding:3px 14px; font-weight:700; font-size:8.5pt;"
+            )
+            self.rel_note.setText(res["error"])
+            fit_wrapped(self.rel_note)
+            self.score_board.set_grade(None)
+            self._clear_evidence()
+            # ⚠️ 三张表全要清（2026-12-23 冒烟测出来的）
+            # ----------------------------------------------------
+            # 不清的话，上一次分析的候选会留在表里 ——
+            # 用户会以为这次的结果里也有那些分子式/化合物。
+            #
+            # 冒烟实测第一次只清了化合物表，主表还留着上一次的 1 行
+            # （C16H32O2），所以这次把主表、同位素 Tab、二级谱 Tab 一起清。
+            self._filling_table = True
+            self.table.setRowCount(0)
+            self._filling_table = False
+            self.iso_title.setText("同位素实测 vs 理论")
+            self.iso_bar.set_data({}, {})
+            # 清空改成表格后的三个控件（2026-12-23）
+            self.iso_obs_table.setRowCount(0)
+            self.iso_theo_table.setRowCount(0)
+            self.iso_obs_note.setText("还没有分析结果。")
+            self.iso_verdict.setText("")
+            self.ms2_title.setText("二级谱碎片")
+            self.ms2_table.setRowCount(0)
+            self.ms2_plot.set_data([], {}, None)
+            self.comp_title.setText("可能的化合物")
+            self.comp_table.setRowCount(0)
+            self._fit_comp_table(1)
+            # RDBE 页也要清 + 仍要把账本显示出来（2026-12-23）
+            # 「一个候选都没剩」恰恰是最该看剔除账本的时候 ——
+            # 用户会问「为什么一个都没有」，答案就在那张表里。
+            self._clear_rdbe()
+            if res.get("rdbe_pruned"):
+                self._fill_prune_table(res["rdbe_pruned"], 0)
+            self.raw_out.setPlainText(solver.format_result(res))
+            self._render_warnings(res.get("warnings") or [])
+            return
+
+        self._render_conclusion(res)
+        self._render_evidence(res)
+        self._render_table(res)
+        self._render_adducts(res)
+        self._render_warnings(res.get("warnings") or [])
+        self.raw_out.setPlainText(solver.format_result(res))
+        self.copy_btn.setEnabled(True)
+
+        # 默认选中第一行，同位素/碎片 Tab 立刻有内容
+        #
+        # 🚨 不能只靠 selectRow(0) 触发渲染（2026-12-22 泰哥实测发现）
+        # ------------------------------------------------------
+        # `selectRow(0)` 在「第 0 行本来就已经选中」时**不发 itemSelectionChanged
+        # 信号**。所以连续分析第二个峰时，_on_candidate_selected 根本不会被调用，
+        # 同位素 Tab 和二级谱 Tab 会一直停在**上一个峰**的内容上。
+        #
+        # 症状：报告里有 12 个碎片，二级谱 Tab 却显示「这次没有」。
+        # 而且这个 bug 只在「连续分析且第一次也是第 0 行」时出现 ——
+        # 单次分析完全正常，所以离屏截图一直没抓到。
+        #
+        # 修法：选行之外，**再显式渲染一次**。不依赖信号链路。
+        cands = res.get("candidates") or []
+        if cands:
+            self.table.selectRow(0)
+            self._render_isotope_for(cands[0])
+            self._render_ms2_for(cands[0])
+            self._render_compounds_for(cands[0])
+        else:
+            self.comp_title.setText("可能的化合物")
+            self.comp_table.setRowCount(0)
+            self._fit_comp_table(1)
+
+        # RDBE 页整页渲染（2026-12-23）
+        # 这一页不跟候选行走 —— 它的两块内容（剔除账本、脂质解码）
+        # 都是**全局**的：账本是整轮枚举的，解码覆盖所有候选。
+        # 跟行走的话，点第 3 名会看到一个只有一行的账本，反而更乱。
+        self._render_rdbe(res)
+
+        # 状态栏也用分数口径（2026-12-24 修不一致）
+        # 之前徽章按分数、状态栏按 reliability，同一个结果两处说法不同：
+        # 徽章「中等」而状态栏「低可信」。统一从分数推。
+        g = solver.grade_result(res)
+        total = g.get("total", 0) if g.get("available") else 0
+        rel = ("high" if total >= 70 else "medium" if total >= 50 else "low") \
+            if g.get("available") else "low"
+        n = res.get("n_candidates_total", 0)
+        self._set_status(
+            f"完成：{res.get('top_formula') or '—'}"
+            f"（{RELIABILITY_LABEL.get(rel, rel)} {total} 分），"
+            f"共 {n} 个候选式。"
+        )
+
+    def _render_conclusion(self, res):
+        # 🚨 徽章改成「由分数决定」，不再直接用 reliability（2026-12-23）
+        # ------------------------------------------------------------
+        # 加了评分板之后出现了两套口径：
+        #   徽章说「高可信」（来自 solve._assess_reliability 的领域规则判断）
+        #   评分板说「52 分、中等，只能当参考」
+        # 实测 m/z 664.4518 就是这样 —— 同位素 M+1 只有理论的 0.63 倍，
+        # 领域规则认为「还没到全盘否定的程度」判了高可信，但分数诚实地
+        # 只有 52。两行字自相矛盾，用户只会更困惑。
+        #
+        # 所以徽章统一从分数推：≥70 高、≥50 中、其余低。
+        # reliability_note 那段详细解释照旧显示 —— 它说的是「为什么」，
+        # 徽章说的是「多好」，分工明确。
+        g = solver.grade_result(res)
+        total = g.get("total", 0) if g.get("available") else 0
+        if not g.get("available"):
+            rel = "low"
+        elif total >= 70:
+            rel = "high"
+        elif total >= 50:
+            rel = "medium"
+        else:
+            rel = "low"
+        color = RELIABILITY_COLOR.get(rel, C_LOW)
+        bg = RELIABILITY_BG.get(rel, C_LOW_BG)
+        self.rel_badge.setText(RELIABILITY_LABEL.get(rel, rel))
+        self.rel_badge.setStyleSheet(
+            f"background:{bg}; color:{color}; border-radius:9px;"
+            f" padding:3px 14px; font-weight:700; font-size:8.5pt;"
+        )
+
+        # ⚠️ 必须清掉空态设的灰色内联样式，否则有结果时式名还是浅灰的
+        #    （2026-12-22 截图发现：C10H14N4O4P2 显示成 #cbd5e1 淡字）
+        #    置空后自动回落到 QSS 里的 #topFormula 规则。
+        self.top_formula.setStyleSheet("")
+        self.top_formula.setText(res.get("top_formula") or "—")
+        conf = res.get("top_confidence") or 0.0
+        n = res.get("n_candidates_total", 0)
+        # 「置信度 xx%」这个说法容易和评分板混淆（2026-12-23）
+        # --------------------------------------------------
+        # confidence 是**相对**值：所有候选归一化后 Top1 占多少。
+        # 20 个候选里占 12% 和有 2 个候选时占 95%，说的是「领先第二名多少」，
+        # 不是「这个答案有多对」。评分板上的才是绝对评价。
+        # 所以这里改成说清是「相对领先」，避免用户拿 12% 去和 34 分对照。
+        if n <= 1:
+            self.top_conf.setText(f"唯一候选 · 中性质量 {res.get('neutral_mass', 0):.4f}")
+        else:
+            self.top_conf.setText(
+                f"相对领先 {conf*100:.0f}% · 共 {n} 个候选 · "
+                f"中性质量 {res.get('neutral_mass', 0):.4f}"
+            )
+        self.rel_note.setText(res.get("reliability_note") or "")
+        fit_wrapped(self.rel_note)
+
+        # 评分板（2026-12-23）
+        # 分数是「这次证据值不值得信」的绝对评价，跟候选排序（相对比较）
+        # 是两回事。所以这里单独算，不复用 confidence。
+        self.score_board.set_grade(solver.grade_result(res))
+
+    def _render_evidence(self, res):
+        """左侧「依据」：按条目排版，不是一段话。
+
+        🚨 为什么重写（2026-12-23 泰哥指出）
+        ----------------------------------
+        原来是 4 行用全角空格拼起来的纯文本，全部挤在一段里：
+            输入 182.0817　POS　[M+H]+　±5 ppm
+            MS1 取自 scan 4196　RT 4.57 min　该谱 821 个峰
+            同位素（电荷 1，质量 good，母峰占基峰 84.8%）：M+1=10.3% ...
+            二级谱 scan 4242　12 个碎片　12 个碎片中 9 个能解释，...
+        问题：全是字，找「电荷是几」「母峰占多少」得逐字扫；第 3、4 行
+        太长，自动换行后和下一行糊在一起。
+
+        ── 排版试了三版（前两版都被截图打回）──────────────────────────
+        第一版：QLabel 富文本 `<td width="74">` 做两列表格。
+          → QLabel 的富文本引擎对 td width 只当建议，「母峰强度」被
+            截成「母峰强」，「碎片解释」也短一截。**不可用。**
+        第二版：标签右侧补全角空格对齐。
+          → 中英文混排算不准（`MS1 来源` 里 MS1 比汉字窄），还是错位。
+        第三版（现在）：**QGridLayout + 真实 QLabel**。
+          标签一列、值一列，列宽由布局管理器按内容算，
+          还能给分组加小标题和分隔线 —— 富文本做不到的事。
+
+        ── 分组 ────────────────────────────────────────────────────
+        条目不是平铺的，按来源分成三组，每组一个灰色小标题。
+        这样 12 行也一眼能看出结构。
+
+        ⚠️ 组名用「同位素峰分析」「二级谱图分析」（2026-12-23 泰哥改）
+        原先是「一级谱」「二级谱」—— 但「一级谱」这个词在质谱里
+        指的是**整张 MS1 全谱**，而这个面板里其实只讲**母峰的
+        同位素峰簇**，用「一级谱」名不副实。改成「同位素峰分析」
+        说的是实际内容。「二级谱」加「图」也一样，下方确实画了谱图。
+        """
+        # 清空上次的内容
+        #
+        # ⚠️ deleteLater() 之后还要 setParent(None)（2026-12-23 截图发现）
+        # ----------------------------------------------------------
+        # takeAt() 只是把 item 从布局里摘掉，widget 本身还活着、
+        # 还贴在原来的位置上。deleteLater() 要等事件循环空闲才真正销毁 ——
+        # 而在这个函数里紧接着就 addWidget 新的一批，**旧的还没被删**，
+        # 于是新旧两批控件叠在同一个位置。
+        #
+        # 症状（真实截图）：依据卡里「还行分析结果」和「m/z / POS…」
+        # 压在一起；上一次的词条残留成一片糊。
+        # 修法：立刻 setParent(None) 把它从父控件上摘下来（不可见），
+        #      再 deleteLater() 让 Qt 稍后回收内存。
+        while self.evid_grid.count():
+            it = self.evid_grid.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        q = res["query"]
+
+        # ---- 第 1 组：输入 ----
+        grp_input = [
+            ("m/z", f"{q['mz']:.4f}"),
+            ("模式", f"{q['polarity']}　{q['adduct']}　±{q['ppm']:g} ppm"),
+        ]
+
+        # ---- 第 2 组：同位素峰 ----
+        grp_ms1 = []
+        sp = res.get("spectrum")
+        if sp:
+            grp_ms1.append(("来源", f"scan {sp['scan']}"))
+            grp_ms1.append(("保留时间", f"{sp['rt']:.2f} min"))
+            grp_ms1.append(("峰数", f"{sp['n_peaks']} 个"))
+        iso = res.get("isotope")
+        if iso:
+            its = iso.get("isotopes") or []
+            qtxt = {"good": "好", "fair": "一般", "poor": "差"}.get(
+                iso.get("quality"), iso.get("quality") or "—")
+            grp_ms1.append(("电荷", str(iso["charge"])))
+            grp_ms1.append(("同位素质量", qtxt))
+            grp_ms1.append(
+                ("母峰强度", f"占基峰 {iso['seed_rel_to_base']:.1f}%"))
+            if len(its) > 1:
+                ratios = "　".join(
+                    f"{i['label']} {i['rel']:.1f}%" for i in its[1:])
+                grp_ms1.append(("伴峰比例", ratios))
+            else:
+                grp_ms1.append(("伴峰", "无"))
+        elif q.get("has_isotope"):
+            grp_ms1.append(("同位素", "已用于打分"))
+        else:
+            grp_ms1.append(("同位素", "没有（只按质量推断）"))
+
+        # ---- 第 3 组：二级谱图 ----
+        grp_ms2 = []
+        m2 = res.get("ms2")
+        if m2:
+            grp_ms2.append(("来源", f"scan {m2['scan']}"))
+            grp_ms2.append(("碎片数", f"{m2['n_frags']} 个"))
+            note = m2.get("note") or ""
+            if note:
+                grp_ms2.append(("解释情况", note))
+        else:
+            grp_ms2.append(("二级谱图", "没有"))
+
+        groups = [("输入", grp_input), ("同位素峰分析", grp_ms1)]
+        if m2:
+            groups.append(("二级谱图分析", grp_ms2))
+
+        row = 0
+        for gi, (gname, items) in enumerate(groups):
+            if gi > 0:
+                # 分隔线：一条淡横线，跨两列
+                line = QFrame()
+                line.setFrameShape(QFrame.HLine)
+                line.setStyleSheet(f"background:{BORDER}; max-height:1px;")
+                line.setFixedHeight(1)
+                self.evid_grid.addWidget(line, row, 0, 1, 2)
+                row += 1
+            gt = QLabel(gname)
+            gt.setObjectName("evidGroup")
+            self.evid_grid.addWidget(gt, row, 0, 1, 2)
+            row += 1
+            for k, v in items:
+                kt = QLabel(k)
+                kt.setObjectName("evidKey")
+                kt.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+                vt = QLabel(v)
+                vt.setObjectName("evidVal")
+                vt.setWordWrap(True)
+                vt.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                self.evid_grid.addWidget(kt, row, 0, Qt.AlignLeft | Qt.AlignTop)
+                self.evid_grid.addWidget(vt, row, 1)
+                row += 1
+        # 标签列定宽 64px：最长标签是「保留时间」「同位素质量」（4~5 字），
+        # 给到 64 之后所有值都从同一位置开始，纵向扫读容易。
+        # （富文本做不到这点，才改用 QGridLayout —— 见方法开头注释）
+        self.evid_grid.setColumnMinimumWidth(0, 64)
+        self.evid_grid.setColumnStretch(0, 0)
+        self.evid_grid.setColumnStretch(1, 1)
+        # 底部留一点空隙
+        self.evid_grid.setRowStretch(row, 1)
+
+    def _clear_evidence(self):
+        """清空依据网格，放一行「—」。"""
+        while self.evid_grid.count():
+            it = self.evid_grid.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                # 同 _render_evidence：先摘下来再删，否则新旧叠在一起
+                w.setParent(None)
+                w.deleteLater()
+        lab = QLabel("—")
+        lab.setObjectName("evidBody")
+        self.evid_grid.addWidget(lab, 0, 0, 1, 2)
+
+    @staticmethod
+    def _rdbe_tooltip(cand) -> str:
+        """候选行的 RDBE 悬停提示：怎么算的、能怎么拆、上界在哪。
+
+        🚨 只说「允许」，不说「含有」（2026-12-23 泰哥定的红线）
+        ---------------------------------------------------
+        tooltip 是最容易被截图转发的界面元素，也是最容易被读成
+        「软件说这个化合物有 1 个苯环」的地方。同一个分子式下，
+        「1 苯环 + 1 羰基」和「5 个孤立双键」的精确质量、同位素
+        分布完全一样 —— MS1 分不开，MS2 也未必分得开。
+
+        所以这里只给三类内容：计算过程（可复核）、上界（必然成立）、
+        直接排除（能真否掉结构）。**不下任何结构结论。**
+        """
+        comp = cand.get("comp") or {}
+        if not comp:
+            return ""
+        try:
+            b = core.rdbe_breakdown(comp)
+        except Exception:
+            return ""
+        t = b["terms"]
+        d = b["rdbe"]
+        lines = [f"RDBE = {d:g}", ""]
+
+        # 计算过程
+        if t["N"] or t["P"]:
+            lines.append("%d − (%d + %d)/2 + (%d + %d)/2 + 1 = %g" % (
+                t["C"], t["H"], t["halogen"], t["N"], t["P"], d))
+        else:
+            lines.append("%d − (%d + %d)/2 + 1 = %g" % (
+                t["C"], t["H"], t["halogen"], d))
+
+        if not b["integer"] or d < 0:
+            lines.append("")
+            lines.append("RDBE 为负或非整数，中性分子不成立。")
+            return "\n".join(lines)
+
+        r = int(round(d))
+        lines.append("")
+        if r == 0:
+            lines.append("0 个当量 —— 完全饱和：无环、无双键、无三键")
+        else:
+            lines.append(f"{r} 个当量可以这样分配（共 {len(b['splits'])} 种）：")
+            for sp in b["splits"][:6]:
+                bits = []
+                if sp["ring"]:
+                    bits.append(f"环{sp['ring']}")
+                if sp["double"]:
+                    bits.append(f"双键{sp['double']}")
+                if sp["triple"]:
+                    bits.append(f"三键{sp['triple']}")
+                lines.append("  " + " + ".join(bits) if bits else "  全饱和")
+            if len(b["splits"]) > 6:
+                lines.append(f"  …另 {len(b['splits']) - 6} 种，见「完整报告」")
+
+        lines.append("")
+        lines.append("必然成立的上界：")
+        lines.append(f"  环 ≤ {b['max_ring']}　苯环 ≤ {b['max_benzene']}"
+                     f"　三键 ≤ {b['max_tb']}")
+        if b["max_benzene"] == 0:
+            lines.append("  → 一定不含芳香环")
+        if b["max_tb"] == 0:
+            lines.append("  → 一定不含三键")
+        if b["max_ring"] == 0:
+            lines.append("  → 一定是开链分子")
+
+        lines.append("")
+        lines.append("⚠ 质谱分不开同分异构体。这是「这个分子式允许什么」，")
+        lines.append("  不是「这个化合物是什么」。定结构要 MS2 / 标品 / NMR。")
+        return "\n".join(lines)
+
+    def _render_table(self, res):
+        self._filling_table = True
+        cands = res.get("candidates") or []
+        self.table.setRowCount(len(cands))
+
+        mono = QFont(FONT_MONO, 9)
+        mono.setBold(True)
+
+        for r, c in enumerate(cands):
+            it0 = QTableWidgetItem(str(r + 1))
+            it0.setTextAlignment(Qt.AlignCenter)
+            it0.setForeground(QColor(MUTED))
+            self.table.setItem(r, 0, it0)
+
+            it1 = QTableWidgetItem(c["formula"])
+            it1.setFont(mono)
+            self.table.setItem(r, 1, it1)
+
+            it2 = QTableWidgetItem(f"{c['ppm']:+.2f}")
+            it2.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            # 偏差超过 2 ppm 标灰，提示它不是最好的那一档
+            it2.setForeground(QColor(TEXT if abs(c["ppm"]) <= 2 else MUTED))
+            self.table.setItem(r, 2, it2)
+
+            it3 = QTableWidgetItem(f"{c['rdbe']:.1f}")
+            it3.setTextAlignment(Qt.AlignCenter)
+            # ── RDBE 列的 tooltip：把拆解直接铺在悬停提示里 ──
+            # 2026-12-23 泰哥：「不仅仅是一个数字 5，你评估下能不能办到」。
+            # 完整报告里有整节拆解，但工程师是一边扫表一边想的，
+            # 让他为了看一个数字去翻报告不现实 —— 悬停就能看。
+            #
+            # ⚠️ 措辞必须是「允许」不是「含有」。tooltip 是最容易被
+            #    截图转发的界面元素，一旦写成「含 1 个苯环」传出去
+            #    就是把猜测当结论。所以这里只说「怎么拆」和「上界」。
+            it3.setToolTip(self._rdbe_tooltip(c))
+            self.table.setItem(r, 3, it3)
+
+            conf = c.get("confidence") or 0.0
+            if conf * 100 >= 0.1:
+                ctxt = f"{conf*100:.1f}%"
+            elif r == 0:
+                ctxt = "<0.1%"
+            else:
+                ctxt = "—"
+            it4 = QTableWidgetItem(ctxt)
+            it4.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            it4.setForeground(QColor(TEXT if r == 0 else MUTED))
+            self.table.setItem(r, 4, it4)
+
+            m = c.get("ms2")
+            if not m or not m.get("n_frags"):
+                mtxt = "—"
+                mcol = MUTED
+            elif not m.get("useful", True):
+                mtxt = f"{m['explain_rate']*100:.0f}%（判据弱）"
+                mcol = MUTED
+            else:
+                mtxt = f"{m['explain_rate']*100:.0f}% · {m['enrichment']:.2f}"
+                mcol = C_HIGH if m["enrichment"] >= 0.45 else (
+                    C_MED if m["enrichment"] >= 0.2 else C_LOW
+                )
+            it5 = QTableWidgetItem(mtxt)
+            it5.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            it5.setForeground(QColor(mcol))
+            self.table.setItem(r, 5, it5)
+
+            # ── 第 7 列：可能是哪些常见化合物 ──
+            # 2026-12-23 泰哥要求「给出最可能 top5 + 化合物类别」。
+            # 措辞必须是「可能是」—— 同一个分子式可能有上千个同分异构体，
+            # MS1/MS2 都分不开，写「就是」是在骗人。
+            #
+            # 🚨 显示策略改了三轮（2026-12-23）
+            # --------------------------------
+            # 第一版：`名字1、名字2、名字3　（类别）`
+            #   问题：5 个名字动辄 120 个字符，460px 根本放不下，
+            #   截图里直接变成 `L-leucine、L-isoleucine、D-leucine、…`
+            #   最要命的「（氨基酸）」被截掉了 —— 而那正是泰哥要的。
+            #
+            # 第二版：**类别放最前面，名字只留第一个 + 共几个**
+            #   `【氨基酸】 L-leucine 等 5 个`
+            #   一眼能看到类别，又不丢「具体是哪个」。
+            #
+            # 第三版（现在）：接入 LIPID MAPS 后加了两件事
+            #   ① 用 display_name() 而不是 name —— 脂质的 IUPAC 名
+            #      有 60 多个字符（`1-hexadecanoyl-2-(9Z-octadecenoyl)-
+            #      sn-glycero-3-phosphocholine`），而脂质组学只认
+            #      `PC 34:1`。优先显示 alias。
+            #   ② 脂质条目前面加 `脂 ` 标记 —— 脂质和代谢物混在一列里，
+            #      标出来才知道这条是 LIPID MAPS 来的。
+            # 第四版（2026-12-23 泰哥指出「写 5 个但只能看到 1 个」）：
+            #   全部候选已经在**下方明细表**里列出来了，这一列只做摘要，
+            #   措辞从「等 5 个」改成「↓ 看下表 5 个」——
+            #   否则用户看到「等 5 个」会以为还有东西没显示。
+            # 第六版（2026-12-23 泰哥：上面不写化合物名称）
+            #   下方已经有「可能的化合物」独立表把 5 个候选全列出来了，
+            #   主表这一列再写第一个名字是重复 ——
+            #   而且写第一个会让人误以为「就这一个」。
+            #   现在只留**类别 + 数量**，做扫读用：
+            #       【氨基酸】 ▼ 共 5 个见下表
+            #   一眼知道「这是氨基酸类，下面还有 5 个细节」。
+            names = compound_name.lookup(c["formula"], limit=5)
+            if names:
+                cls_list = compound_name.classes_of(c["formula"])
+                cls_txt = "、".join(cls_list[:2]) if cls_list else ""
+                is_lipid = names[0].get("src") == "LM"
+                more = f"　▼ 共 {len(names)} 个见下表"
+                tag = "脂 " if is_lipid else ""
+                # 类别用【】框起来 —— QTableWidgetItem 只支持纯文本，
+                # 没法给同一格里的两段用不同颜色，所以靠符号区分视觉层级。
+                txt = f"【{cls_txt}】{tag}{more}" if cls_txt else f"{tag}{more.strip()}"
+                it6 = QTableWidgetItem(txt)
+                it6.setForeground(QColor(TEXT))
+                tip = (f"类别：{cls_txt}\n\n" + self._compound_tip(names)
+                       if cls_txt else self._compound_tip(names))
+                it6.setToolTip(tip)
+            else:
+                it6 = QTableWidgetItem("—（库里未收录）")
+                it6.setForeground(QColor(MUTED))
+                it6.setToolTip(
+                    "化合物库里没有这个分子式的记录。\n"
+                    "不代表它不存在 —— 只是「不在我们收录的分子式里」，\n"
+                    "可能是冷门天然产物、药物、或非生物来源的化合物。")
+            self.table.setItem(r, 6, it6)
+
+            if c.get("iso_hard_fail"):
+                for col in range(7):
+                    it = self.table.item(r, col)
+                    if it and col != 1:
+                        it.setForeground(QColor("#94a3b8"))
+                it1.setToolTip("这个分子式的理论同位素跟实测对不上，已沉到后面")
+
+        # 填完统一刷一遍对齐 —— 比上面逐格设更可靠：
+        # 逐格设的话，某天有人新加一列忘了写 setTextAlignment，
+        # 那一列就悄悄变成默认左对齐，表面看只有这一列歪了，很难发现。
+        # 这里按 _col_aligns 一次性覆盖所有已填充的格子。
+        self._apply_col_aligns(self.table)
+        self._filling_table = False
+
+    def _render_isotope_for(self, cand):
+        res = self.result or {}
+        iso = res.get("isotope") or {}
+        obs = {i["label"]: i["rel"] for i in (iso.get("isotopes") or [])}
+        theo = cand.get("iso_theory") or {}
+        self.iso_bar.set_data(obs, theo)
+
+        self.iso_title.setText(
+            f"同位素实测 vs 理论 —— {cand['formula']}"
+        )
+
+        # ── 上表：实测同位素 ──
+        self.iso_obs_table.setRowCount(0)
+        if obs:
+            self.iso_obs_note.setText(
+                "电荷 %d　·　质量 %s　·　母峰占基峰 %.1f%%" % (
+                    iso.get("charge", 1), iso.get("quality", "?"),
+                    iso.get("seed_rel_to_base", 0)))
+            items = iso.get("isotopes") or []
+            self.iso_obs_table.setRowCount(len(items))
+            for r, it in enumerate(items):
+                ppm = it.get("ppm")
+                pstr = "—" if ppm is None else f"{ppm:+.2f}"
+                cells = [it["label"], f"{it['mz']:.4f}",
+                         f"{it['rel']:.1f}%", pstr]
+                for c, txt in enumerate(cells):
+                    cell = QTableWidgetItem(txt)
+                    # 标记列居中，数字列右对齐
+                    cell.setTextAlignment(
+                        Qt.AlignCenter if c == 0
+                        else Qt.AlignRight | Qt.AlignVCenter)
+                    if c == 0:
+                        cell.setFont(QFont(FONT_MONO, 9))
+                    # ppm 偏差大的标橙：这是「这个峰可能混了别的东西」的信号
+                    if c == 3 and ppm is not None and abs(ppm) > 10:
+                        cell.setForeground(QColor(C_LOW))
+                    self.iso_obs_table.setItem(r, c, cell)
+            self.iso_obs_table.setVisible(True)
+        else:
+            self.iso_obs_note.setText(
+                "这次没有可用的同位素实测数据（没文件，或簇提不出来）。")
+            self.iso_obs_table.setVisible(False)
+        self._fit_small_table(self.iso_obs_table)
+
+        # ── 下表：理论 vs 实测 ──
+        self.iso_lbl_theo.setText(f"理论同位素 —— {cand['formula']}")
+        rows = []
+        for k in ("M", "M+1", "M+2", "M+3", "M+4"):
+            t = theo.get(k)
+            if t is None:
+                continue
+            o = obs.get(k)
+            if o is None:
+                rows.append((k, f"{t:.1f}%", "—", "—", False))
+            else:
+                ratio = o / t if t > 0 else 0
+                bad = ((k == "M+1" and not (0.6 <= ratio <= 1.7)) or
+                       (k == "M+2" and not (0.35 <= ratio <= 2.8)))
+                rows.append((k, f"{t:.1f}%", f"{o:.1f}%",
+                             f"{ratio:.2f}", bad))
+        self.iso_theo_table.setRowCount(len(rows))
+        for r, (k, tstr, ostr, rstr, bad) in enumerate(rows):
+            for c, txt in enumerate((k, tstr, ostr, rstr)):
+                cell = QTableWidgetItem(txt)
+                cell.setTextAlignment(Qt.AlignCenter if c == 0
+                                      else Qt.AlignRight | Qt.AlignVCenter)
+                if c == 0:
+                    cell.setFont(QFont(FONT_MONO, 9))
+                if bad:
+                    # 对不上的整行标橙 —— 一眼看出是哪个同位素峰否定它
+                    cell.setForeground(QColor(C_LOW))
+                self.iso_theo_table.setItem(r, c, cell)
+        self._fit_small_table(self.iso_theo_table)
+
+        # ── 结论行 ──
+        if cand.get("iso_hard_fail"):
+            self.iso_verdict.setText(
+                "⚠ 这个分子式的理论同位素跟实测明显对不上（橙色那一行），"
+                "所以它被排到了后面 —— 质量虽接近，但同位素否定了它。")
+            self.iso_verdict.setStyleSheet(f"color:{C_LOW};")
+        else:
+            self.iso_verdict.setText(
+                "✓ 理论同位素与实测吻合"
+                "（M+1 在 0.6–1.7 倍、M+2 在 0.35–2.8 倍内）")
+            self.iso_verdict.setStyleSheet(f"color:{C_HIGH};")
+
+    def _render_ms2_for(self, cand):
+        res = self.result or {}
+        m2 = res.get("ms2")
+        cname = cand["formula"]
+        self.ms2_title.setText(f"二级谱碎片 vs {cname}")
+
+        if not m2 or not m2.get("fragments"):
+            self.ms2_table.setRowCount(0)
+            self.ms2_plot.set_data([], {}, None)
+            # 共隔离谱要单独说明：不是「没采到」，是采到了但混了别的离子
+            if m2 and (m2.get("quality") or {}).get("clean") is False:
+                why = "；".join((m2.get("quality") or {}).get("reasons") or [])
+                self.ms2_title.setText(
+                    f"二级谱 —— scan {m2.get('scan')} 是共隔离谱，未采用"
+                )
+                self.ms2_table.setRowCount(1)
+                it = QTableWidgetItem(
+                    f"DDA 隔离窗口里混进了别的母离子（{m2.get('note')}），"
+                    f"它的碎片会误导判断，所以这次没有用二级谱。"
+                    f"数据里也没找到更干净的谱。"
+                )
+                it.setForeground(QColor(C_MED))
+                self.ms2_table.setItem(0, 0, it)
+                self.ms2_table.setSpan(0, 0, 1, 5)
+                return
+            self.ms2_title.setText(
+                "二级谱 —— 这次没有（这份数据里没采到该 m/z 的 MS2，或碎片太少）"
+            )
+            return
+
+        # 用了干净谱时，把谱质量也标出来（让用户知道这个证据有多可靠）
+        q = m2.get("quality") or {}
+        if q.get("clean") and q.get("residual") is not None:
+            self.ms2_title.setText(
+                f"二级谱碎片 vs {cname}　"
+                f"（scan {m2.get('scan')}，RT {m2.get('rt', 0):.2f} min，"
+                f"母峰残留 {q.get('residual', 0):.0f}%）"
+            )
+
+        cm = cand.get("ms2") or {}
+        detail = cm.get("detail") or []
+        assign = cm.get("assign") or {}
+        explain_map = {}
+        for mzt, ok in detail:
+            explain_map[round(mzt, 4)] = ok
+
+        frags = m2["fragments"]
+        max_i = max((i for _, i in frags), default=1) or 1
+        mono = QFont(FONT_MONO, 9)
+
+        # 谱图：棒状图用完整峰表（不是提纯后的碎片），这样用户看到的就是真实谱。
+        # 画图时只标「能/不能解释」，但母离子和共隔离离子的峰也在图上 ——
+        # 这是对的，因为仪器采到的就是这些。
+        self.ms2_plot.set_data(
+            m2.get("raw_peaks") or frags,
+            explain_map,
+            m2.get("precursor_mz"),
+        )
+
+        # ── 表格：整张谱全部列出，每行标角色 ──
+        #  2026-12-22 泰哥：「碎片列表凭什么不能有母离子？说清楚就行。」
+        #  所以不再过滤，parent_peak / isotope / coiso 都保留并注明。
+        rows = m2.get("peak_rows") or [
+            {"mz": mz, "intensity": i, "rel": i / max_i * 100,
+             "role": "fragment", "note": ""}
+            for mz, i in frags
+        ]
+        self.ms2_table.setRowCount(len(rows))
+
+        role_text = {
+            "fragment": ("碎片，参与打分", C_HIGH),
+            "precursor": ("母离子（未打碎）", C_MED),
+            "isotope": ("同位素峰", MUTED),
+            "coiso": ("共隔离离子", C_LOW),
+            "minor": ("未参与打分", MUTED),
+        }
+
+        for r, row in enumerate(rows):
+            mz, inten, role = row["mz"], row["intensity"], row["role"]
+
+            it0 = QTableWidgetItem(f"{mz:.4f}")
+            it0.setFont(mono)
+            self.ms2_table.setItem(r, 0, it0)
+
+            # 强度：≥10% 取整，<10% 保留一位小数
+            pct = row.get("rel", 0.0)
+            it1 = QTableWidgetItem(f"{pct:.0f}" if pct >= 10 else f"{pct:.1f}")
+            it1.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if pct < 0.5:
+                it1.setForeground(QColor(MUTED))
+            self.ms2_table.setItem(r, 1, it1)
+
+            # 解释列：能解释就写碎片离子式，解释不了写 ✗
+            a = assign.get(round(mz, 4)) or {}
+            it2 = QTableWidgetItem()
+            if role in ("precursor", "coiso", "isotope"):
+                it2.setText("—")
+                it2.setForeground(QColor(MUTED))
+            elif a.get("ok"):
+                it2.setText(a.get("ion") or "✓")
+                it2.setForeground(QColor(C_HIGH))
+                it2.setFont(mono)
+                tip = f"中性质量 {mz - (1.00728 if not a.get('radical') else 0):.4f}"
+                if a.get("ppm") is not None:
+                    tip += f"，偏差 {a['ppm']:+.1f} ppm"
+                it2.setToolTip(tip)
+            elif a:
+                it2.setText("✗ 解释不了")
+                it2.setForeground(QColor(C_LOW))
+                it2.setToolTip(
+                    "这个 m/z 找不到任何一个「母式的子式 + 合理中性丢失」的组合。\n"
+                    "可能是：① 共隔离进来的别的离子的碎片；"
+                    "② 母式不对；③ 质量偏差超出容差。"
+                )
+            else:
+                it2.setText("—")
+                it2.setForeground(QColor(MUTED))
+            it2.setTextAlignment(Qt.AlignCenter)
+            self.ms2_table.setItem(r, 2, it2)
+
+            # 中性丢失列
+            it3 = QTableWidgetItem(a.get("loss") or ("—" if not a.get("ok") else "—"))
+            it3.setTextAlignment(Qt.AlignCenter)
+            it3.setFont(mono)
+            if a.get("ok") and a.get("loss"):
+                it3.setToolTip(f"丢掉 {a['loss']}（{a.get('loss_mass', 0):.3f} Da）")
+            else:
+                it3.setForeground(QColor(MUTED))
+            self.ms2_table.setItem(r, 3, it3)
+
+            # 角色说明列
+            label, col = role_text.get(role, ("—", MUTED))
+            txt = label
+            if row.get("note"):
+                txt = f"{label} · {row['note']}"
+            it4 = QTableWidgetItem(txt)
+            it4.setForeground(QColor(col))
+            it4.setToolTip(row.get("note") or label)
+            self.ms2_table.setItem(r, 4, it4)
+
+        # 填完统一刷对齐（同主表/候选表）
+        self._apply_col_aligns(self.ms2_table)
+
+        if cm:
+            n = cm.get("n_frags", 0)
+            e = cm.get("n_explained", 0)
+            nr = cm.get("null_rate", 0) * 100
+            enr = cm.get("enrichment", 0)
+            if not cm.get("useful", True):
+                suffix = "（这个分子式什么都能解释，碎片对它没有区分力，不能当支持证据）"
+            else:
+                suffix = f"　随机质量可解释率 {nr:.0f}%，超出量 {enr:.2f}"
+            n_extra = len(rows) - n
+            extra = (f"　（整张谱共 {len(rows)} 个峰，其中 {n} 个碎片参与打分，"
+                     f"其余 {n_extra} 个是母离子/同位素/共隔离离子）"
+                     if n_extra > 0 else "")
+            self.ms2_title.setText(
+                f"二级谱 vs {cname} —— {e}/{n} 能解释{suffix}{extra}"
+            )
+
+    def _render_adducts(self, res):
+        alts = res.get("adduct_alternatives") or []
+        self.adduct_table.setRowCount(len(alts))
+        mono = QFont(FONT_MONO, 9)
+        for r, a in enumerate(alts):
+            self.adduct_table.setItem(r, 0, QTableWidgetItem(a["adduct"]))
+            it1 = QTableWidgetItem(f"{a['neutral_mass']:.4f}")
+            it1.setFont(mono)
+            it1.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.adduct_table.setItem(r, 1, it1)
+            it2 = QTableWidgetItem(str(a["n_candidates"]))
+            it2.setTextAlignment(Qt.AlignCenter)
+            self.adduct_table.setItem(r, 2, it2)
+            it3 = QTableWidgetItem(a.get("top_formula") or "—")
+            it3.setFont(mono)
+            self.adduct_table.setItem(r, 3, it3)
+            self.adduct_table.setItem(r, 4, QTableWidgetItem(a.get("description", "")))
+
+    def _render_warnings(self, warns):
+        if not warns:
+            self.warn_box.hide()
+            return
+        self.warn_box.show()
+        self.warn_body.setText("\n\n".join(f"· {w}" for w in warns))
+        fit_wrapped(self.warn_body)
+
+    def _show_empty_state(self):
+        """空态：还没分析时，结论卡片要有话说，不能只躺一个「—」。"""
+        self.rel_badge.setText("待分析")
+        self.rel_badge.setStyleSheet(
+            f"background:#e2e8f0; color:{MUTED}; border-radius:9px;"
+            f" padding:3px 12px; font-weight:700; font-size:8.5pt;"
+        )
+        self.top_formula.setText("—")
+        self.top_formula.setStyleSheet(
+            f"font-family:'{FONT_MONO}'; font-size:22pt; font-weight:700;"
+            f" color:#cbd5e1;"
+        )
+        self.top_conf.setText("在上面填入 m/z，选 POS/NEG，按回车")
+        self.score_board.set_grade(None)
+        self.rel_note.setText(
+            "有 .raw / .mzXML 就选上 —— 程序会自动提同位素峰和二级谱，"
+            "结果会可靠得多。没有文件也能算，但质量大时基本没法判断。"
+        )
+        fit_wrapped(self.rel_note)
+
+    def _set_status(self, msg):
+        self.status.setText(msg)
+
+
+def _selftest() -> int:
+    """--selftest：检查这份安装是不是完整的。返回 0 表示全部通过。
+
+    🚨 为什么需要这个（2026-12-24 打包时加的）
+    ======================================
+    打包后「窗口能开」不等于「功能能用」。Qt 的 DLL 是惰性加载的 ——
+    缺了 Qt6Pdf.dll 也要等到用户点导出 PDF 才崩。同理，data/ 目录
+    缺了 compounds.json.gz，要等分析完想查化合物名时才报错。
+
+    所以自检要做的是**把每条数据链路都摸一遍**，而不是只看能不能 import：
+      ① 数据处理：能不能真的加载化合物库（需要 data/ 里的文件）
+      ② 计算：能不能跑一次完整的分子式枚举 + 评分
+      ③ 界面：能不能构造主窗口（需要 Qt 的平台插件）
+
+    用户在命令行跑 `MolPredict.exe --selftest` 就能知道装得对不对。
+    """
+    import traceback
+    fails = []
+
+    def check(name, fn):
+        try:
+            detail = fn()
+            print(f"  [OK]   {name}" + (f"　{detail}" if detail else ""))
+        except Exception as e:
+            print(f"  [失败] {name}：{e}")
+            traceback.print_exc()
+            fails.append(name)
+
+    print("MolPredict 自检")
+    print("=" * 56)
+
+    # ---- ① 数据文件 ----
+    print("\n[1/3] 数据文件")
+
+    def _t_db():
+        import compound_name as cn
+        db = cn._load()
+        # ⚠️ _load() 内部有 try/except 兜底，读失败会返回 {} 而不抛异常
+        # 所以这里必须**自己检查空库**，否则数据缺了自检照样报 OK
+        if not db:
+            raise RuntimeError(
+                f"化合物库是空的，data/ 目录可能缺失（找的是 {cn._DATA}）"
+            )
+        return f"化合物库 {len(db)} 条"
+    check("化合物库加载", _t_db)
+
+    def _t_zh():
+        import compound_name as cn
+        cn._load_zh()
+        return "中文名表加载"
+    check("中文名表加载", _t_zh)
+
+    # ---- ② 计算链路 ----
+    print("\n[2/3] 计算链路")
+
+    def _t_enum():
+        import core
+        rows = core.enumerate_formulas(181.0739, ppm=5.0)
+        if not rows:
+            raise RuntimeError("一个候选都没枚举出来")
+        return f"{len(rows)} 个候选，Top1 {rows[0]['formula']}"
+    check("分子式枚举", _t_enum)
+
+    def _t_grade():
+        import solve
+        # ⚠️ 同位素观测值必须是**真实数据**（2026-12-24）
+        # 317.0564 在 QC-1_POS.mzXML 里的实测值是 M+1=10.98%、M+2=1.77%。
+        # 我第一版随手写了 10.3 / 1.4，结果评分只有 25 分 ——
+        # 自检本身没问题，但这行输出会让用户以为软件算错了。
+        # 用真实值跑出来是 64 分，跟正常使用时的结果对得上。
+        res = solve.solve(317.0564, "POS", "[M+H]+", ppm=5.0,
+                          observed_m1=10.98, observed_m2=1.77)
+        g = solve.grade_result(res)
+        if not g.get("available"):
+            raise RuntimeError("评分没算出来")
+        if res.get("top_formula") != "C10H14N4O4P2":
+            raise RuntimeError(
+                f"Top1 应该是 C10H14N4O4P2，实际 {res.get('top_formula')}"
+            )
+        # 自检走的是「手填同位素、无二级谱」路径，只有两项证据，
+        # 所以分数会封顶在 84。这不是 bug —— 同一份数据走文件路径
+        # （多一项二级谱，该项 48 分）会得 64 分，更低。
+        # 多一项弱证据反而压低总分，正是「短板优先」的设计意图。
+        return f"{res.get('top_formula')} {g['total']} 分（手填同位素，两项证据）"
+    check("推断 + 评分", _t_grade)
+
+    # ---- ③ 界面 ----
+    print("\n[3/3] 界面")
+
+    def _t_window():
+        w = MainWindow()
+        w.resize(1000, 700)
+        # 必须真正绘制一次 —— 只构造不绘制，缺字体/缺插件都发现不了
+        pix = w.grab()
+        w.close()
+        if pix.isNull():
+            raise RuntimeError("窗口渲染出来是空图")
+        return f"渲染 {pix.width()}×{pix.height()}"
+    check("主窗口渲染", _t_window)
+
+    # ---- 汇总 ----
+    print("\n" + "=" * 56)
+    if fails:
+        print(f"自检未通过：{len(fails)} 项失败 —— {'、'.join(fails)}")
+        print("如果是数据文件缺失，检查 MolPredict.exe 同级的 data/ 目录。")
+        return 1
+    print("自检全部通过，这份安装是完整的。")
+    return 0
+
+
+def main():
+    # --selftest：命令行自检，不开窗口（2026-12-24）
+    # 放在 QApplication 之前判断，避免无显示环境下连自检都跑不了
+    if "--selftest" in sys.argv:
+        # 自检要在没有窗口的情况下也能跑，所以用 offscreen 平台
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication(sys.argv)
+        sys.exit(_selftest())
+
+    # ⚠️ 高分屏缩放：Qt6 默认就开着，不要再设 AA_UseHighDpiPixmaps
+    #    那个枚举在 Qt6 已废弃，设了只会刷一条 DeprecationWarning。
+    app = QApplication(sys.argv)
+    app.setApplicationName("MolPredict")
+
+    # 中文字体兜底（万一没有微软雅黑）
+    families = set(QFontDatabase.families())
+    global FONT_UI
+    for cand in ("Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑",
+                 "PingFang SC", "Noto Sans CJK SC"):
+        if cand in families:
+            FONT_UI = cand
+            break
+
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

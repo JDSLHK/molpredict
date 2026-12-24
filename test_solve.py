@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+"""solve.py + spectra.py 的端到端测试。
+
+分三部分：
+  1. 纯 m/z 路径（无文件）—— 已知标准品必须命中
+  2. 带真实文件路径 —— 链路必须走通、结果必须自洽
+  3. 异常处理 —— 文件不存在/没这个 m/z 时必须优雅降级
+"""
+
+import sys, io, os, random
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+
+import core, solve
+
+PASS = FAIL = 0
+
+
+def check(name, got, expect, tol=None):
+    global PASS, FAIL
+    if tol is not None:
+        ok = abs(got - expect) <= tol
+    else:
+        ok = got == expect
+    print(f"  [{'OK' if ok else 'FAIL'}] {name:<52} {got}")
+    if ok:
+        PASS += 1
+    else:
+        FAIL += 1
+        print(f"         期望 {expect}")
+
+
+print("=" * 78)
+print("1. 纯 m/z 路径：已知标准品必须命中真值")
+print("=" * 78)
+
+# 有 ground truth 的标准品（m/z 用精确计算值，不用文献值）
+CASES = [
+    ("亮氨酸",   "C6H13NO2",   "[M+H]+", "POS"),
+    ("咖啡因",   "C8H10N4O2",  "[M+H]+", "POS"),
+    ("葡萄糖",   "C6H12O6",   "[M+H]+", "POS"),
+    ("皮质醇",   "C21H30O5",  "[M+H]+", "POS"),
+    ("青霉素G",  "C16H18N2O4S", "[M+H]+", "POS"),
+]
+
+random.seed(2026)
+for name, truth, ad, pol in CASES:
+    M = core.monoisotopic_mass(core.parse_formula(truth))
+    mz = core.ion_mz(M, ad)
+    theo = core.isotope_ratios(core.parse_formula(truth))
+    # 模拟实测：真值 + 3% 相对误差（M+1）、8%（M+2）
+    m1 = theo["M+1"] * (1 + random.gauss(0, 0.03)) if theo.get("M+1") else None
+    m2 = theo["M+2"] * (1 + random.gauss(0, 0.08)) if theo.get("M+2") else None
+
+    r = solve.solve(mz, pol, adduct=ad, observed_m1=m1, observed_m2=m2)
+    check(f"{name} 有同位素 → Top1 命中真值", r["top_formula"], truth)
+
+
+print()
+print("=" * 78)
+print("2. 加合物换算：不同加合物必须推出不同中性质量")
+print("=" * 78)
+
+M = core.monoisotopic_mass(core.parse_formula("C6H12O6"))
+for ad, shift in [("[M+H]+", 1.00727646), ("[M+Na]+", 22.98922070),
+                  ("[M+NH4]+", 18.03382555), ("[M+K]+", 38.96315791)]:
+    mz = core.ion_mz(M, ad)
+    r = solve.solve(mz, "POS", adduct=ad)
+    check(f"{ad} 推出的中性质量对", r["neutral_mass"], M, tol=1e-6)
+
+
+print()
+print("=" * 78)
+print("3. 多电荷加合物（这里曾经有 bug：存成了 (n*H)/n）")
+print("=" * 78)
+
+for ad, n_h in [("[M+2H]2+", 2), ("[M+3H]3+", 3)]:
+    mz = core.ion_mz(M, ad)
+    expected_mz = (M + n_h * 1.00727646) / n_h
+    check(f"{ad} m/z 对（vs 手算）", mz, expected_mz, tol=1e-6)
+    check(f"{ad} 反算中性质量", core.neutral_mass(mz, ad), M, tol=1e-6)
+
+
+print()
+print("=" * 78)
+print("4. 可信度评估：该说 LOW 的时候必须说 LOW")
+print("=" * 78)
+
+# 小分子、唯一候选 → high
+r = solve.solve(132.1019, "POS")
+check("亮氨酸（唯一候选）→ high", r["reliability"], "high")
+
+# 大分子、很多候选、无同位素 → low
+r = solve.solve(764.4000, "POS")
+check("764 Da 无同位素 → low", r["reliability"], "low")
+check("764 Da 无同位素 → 候选数 >20", r["n_candidates_total"] > 20, True)
+check("764 Da 无同位素 → 有警告", len(r["warnings"]) > 0, True)
+
+# ⚠️ 关键回归：同位素跟候选完全对不上时，必须判 low
+# 踩过的坑：原来只看 softmax 相对置信度，Top1 拿到 100% 就给 HIGH。
+# 实际它理论 M+2=5.9%，实测只有 0.8%，差 7 倍，早就该否定。
+r = solve.solve(217.0032, "POS", observed_m1=7.3, observed_m2=0.8)
+check("同位素与所有候选都不符 → low", r["reliability"], "low")
+check("同位素与所有候选都不符 → 说明原因",
+      "对不上" in r["reliability_note"], True)
+
+# 反之：同位素吻合时必须敢说 high
+M = core.monoisotopic_mass(core.parse_formula("C8H10N4O2"))   # 咖啡因
+mz = core.ion_mz(M, "[M+H]+")
+theo = core.isotope_ratios(core.parse_formula("C8H10N4O2"))
+r = solve.solve(mz, "POS", observed_m1=theo["M+1"], observed_m2=theo["M+2"])
+check("咖啡因同位素吻合 → high", r["reliability"], "high")
+
+
+print()
+print("=" * 78)
+print("5. 异常处理：不该崩，必须优雅降级")
+print("=" * 78)
+
+r = solve.solve(132.1019, "WRONG")
+check("模式写错 → 返回 error", "error" in r, True)
+
+r = solve.solve(132.1019, "POS", adduct="[M-H]-")
+check("POS 配负离子加合物 → 报错", "error" in r, True)
+
+r = solve.solve(10.0, "POS")
+check("m/z 太小 → 报错或空候选",
+      "error" in r or not r.get("candidates"), True)
+
+r = solve.solve(99999.0, "POS")
+check("m/z 太大 → 报错或空候选",
+      "error" in r or not r.get("candidates"), True)
+
+r = solve.solve_from_file(132.1019, r"Z:\不存在的文件.mzXML", "POS")
+check("文件不存在 → 降级但仍出结果", bool(r.get("candidates")), True)
+check("文件不存在 → 有降级警告", any("降级" in w for w in r.get("warnings", [])), True)
+
+print()
+print("=" * 78)
+print("6. 真实文件端到端（有的话）")
+print("=" * 78)
+
+REAL = r"E:\Python\extractMZ\P1_SR_1.mzXML"
+if os.path.exists(REAL):
+    r = solve.solve_from_file(549.3446, REAL, "POS")
+    check("真实文件 → 找到了谱", "spectrum" in r, True)
+    check("真实文件 → 提到了同位素", "isotope" in r, True)
+    if "isotope" in r:
+        m1 = r["isotope"]["isotopes"]
+        check("真实文件 → 同位素簇 >=3 个峰", len(m1) >= 3, True)
+        check("真实文件 → 簇质量不为 poor", r["isotope"]["quality"] != "poor", True)
+    check("真实文件 → 有候选式", bool(r.get("candidates")), True)
+
+    # 不存在的 m/z 必须优雅降级
+    r2 = solve.solve_from_file(1234.5678, REAL, "POS")
+    check("真实文件里没有的 m/z → 降级",
+          any("没找到" in w for w in r2.get("warnings", [])), True)
+else:
+    print(f"  跳过（{REAL} 不存在）")
+
+
+print()
+print("=" * 78)
+print("7. 回归：RT 单位 + MS2 母离子物理一致性（2026-12-22 泰哥实测发现）")
+print("=" * 78)
+
+QC = r"E:\GitHub\S-005-formula-finder\testdata\QC-1_POS.mzXML"
+if os.path.exists(QC):
+    import spectra
+
+    # ── RT 单位：内部必须是分钟 ──
+    idx = spectra.get_ms1_index(QC)
+    last_rt = idx[-1]["rt"]
+    check("RT 单位是分钟（最后一张应 ≈12 min）",
+          11.0 < last_rt < 13.0, True)
+
+    # ── 报告里的 RT 必须标 min 不能标 s ──
+    r = solve.solve_from_file(132.1025, QC, "POS")
+    rep = solve.format_result(r)
+    check("报告里 RT 标 min", "RT=3.96 min" in rep or " min" in rep, True)
+    check("报告里没有 'RT=..s' 错误单位",
+          __import__("re").search(r"RT=[\d.]+s\b", rep) is None, True)
+
+    # ── MS2 选谱：同一个色谱峰上有 6 张谱，母离子全标 132.1021，
+    #    但 3575（+1峰 24.8%）和 3631（+2峰 27.9%）都是共隔离脏谱。
+    #    必须选干净的那几张（3542/3724/3812/3900）。 ──
+    m2 = r.get("ms2") or {}
+    CLEAN_SCANS = {"3542", "3724", "3812", "3900"}
+    check("132.1025 选中的是干净谱（不是 3575/3631）",
+          str(m2.get("scan")) in CLEAN_SCANS, True)
+    check("132.1025 的 MS2 母离子是 132.10",
+          abs(m2.get("precursor_mz", 0) - 132.1021) < 0.01, True)
+    check("132.1025 的谱标记为干净",
+          (m2.get("quality") or {}).get("clean"), True)
+    check("132.1025 二级谱能给出候选（不是空）",
+          m2.get("n_frags", 0) >= 4, True)
+
+    # ── 共隔离检测本身：6 张谱的 cleanliness 必须逐一判对 ──
+    ok_map = {"3542": True, "3575": False, "3631": False,
+              "3724": True, "3812": True, "3900": True}
+    for scan, want in ok_map.items():
+        sp = next((x for x in spectra.get_ms2_index(QC)
+                   if str(x["scan"]) == scan), None)
+        if not sp:
+            continue
+        got = spectra.assess_ms2_quality(sp)["clean"]
+        check(f"scan {scan} 干净={want}", got, want)
+
+    # ── 反向验证：正常谱不能被误伤（这是第一版判据犯的错）──
+    r2 = solve.solve_from_file(317.0564, QC, "POS")
+    m2b = r2.get("ms2") or {}
+    check("317.0564 的 MS2 正常可用（没被物理检查误伤）",
+          m2b.get("n_frags", 0) >= 4, True)
+    check("317.0564 Top1 仍是 C10H14N4O4P2",
+          r2.get("top_formula"), "C10H14N4O4P2")
+else:
+    print(f"  跳过（{QC} 不存在）")
+
+
+print()
+print("=" * 78)
+print(f"结果：{PASS} 通过 / {FAIL} 失败")
+print("=" * 78)
+sys.exit(0 if FAIL == 0 else 1)
