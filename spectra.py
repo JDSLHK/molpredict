@@ -159,6 +159,29 @@ def find_msconvert() -> str:
     return which or ""
 
 
+MS_OUT_EXT = ".mzML"
+
+
+def build_msconvert_cmd(msconvert: str, src: str, out_dir: str) -> list:
+    """构造 msconvert 命令行。
+
+    抽成独立函数是为了能被 --selftest 直接检查（2026-12-24）。
+    原来的 bug 就出在这个列表里：输出格式写成了裸参数 out_ext=".mzXML"，
+    msconvert 不认位置参数、把它当输入文件忽略，静默走了默认的 --mzML，
+    代码却按 .mzXML 去找产物，于是报「转换后没找到」。
+    这段逻辑埋在 ensure_readable 里自检没法单独验证，所以拆出来。
+
+    正确写法是传**开关**：--mzML / --mzXML（见 msconvert --help）。
+    统一走 mzML：pyteomics 两种都能读，而 .wiff 只能转 mzML，
+    少一条分支就少一处出错的地方。
+    """
+    return [
+        msconvert, src, "-o", out_dir, "--mzML",
+        "--mz64", "--inten64",
+        "--filter", "peakPicking vendor",
+    ]
+
+
 def ensure_readable(path: str) -> str:
     """保证有一个可读的 mzXML/mzML。.raw 会先转换。
 
@@ -186,13 +209,9 @@ def ensure_readable(path: str) -> str:
         )
 
     out_dir = tempfile.mkdtemp(prefix="s005_")
-    out_ext = ".mzML" if ext == ".wiff" else ".mzXML"
+    out_ext = MS_OUT_EXT
     base = os.path.splitext(os.path.basename(path))[0]
-    cmd = [
-        msconvert, path, "-o", out_dir, out_ext,
-        "--mz64", "--inten64",
-        "--filter", "peakPicking vendor",
-    ]
+    cmd = build_msconvert_cmd(msconvert, path, out_dir)
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     except subprocess.TimeoutExpired:
@@ -203,7 +222,19 @@ def ensure_readable(path: str) -> str:
 
     out_path = os.path.join(out_dir, base + out_ext)
     if not os.path.exists(out_path):
-        raise SpectrumUnavailableError(f"转换后没找到 {out_path}")
+        # ⚠️ msconvert 有些情况会「跳过文件但返回 0」（比如文件被占用、
+        #    或输入格式认不出来）。所以不能只看 returncode，必须验产物。
+        #    报错时把目录里的实际内容列出来，否则用户和我都只能靠猜。
+        try:
+            got = os.listdir(out_dir)
+        except OSError:
+            got = []
+        raise SpectrumUnavailableError(
+            f"msconvert 没有生成预期文件。\n"
+            f"期望：{out_path}\n"
+            f"实际目录内：{got or '（空）'}\n"
+            f"如果是空目录，可能是文件正被其它程序占用，或 msconvert 认不出这个文件。"
+        )
     return out_path
 
 

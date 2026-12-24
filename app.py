@@ -3061,7 +3061,7 @@ def _selftest() -> int:
     print("=" * 56)
 
     # ---- ① 数据文件 ----
-    print("\n[1/3] 数据文件")
+    print("\n[1/4] 数据文件")
 
     def _t_db():
         import compound_name as cn
@@ -3082,7 +3082,7 @@ def _selftest() -> int:
     check("中文名表加载", _t_zh)
 
     # ---- ② 计算链路 ----
-    print("\n[2/3] 计算链路")
+    print("\n[2/4] 计算链路")
 
     def _t_enum():
         import core
@@ -3115,8 +3115,56 @@ def _selftest() -> int:
         return f"{res.get('top_formula')} {g['total']} 分（手填同位素，两项证据）"
     check("推断 + 评分", _t_grade)
 
-    # ---- ③ 界面 ----
-    print("\n[3/3] 界面")
+    # ---- ③ 外部依赖：.raw 转换 ----
+    # 🚨 加这一段的原因（2026-12-24 泰哥实测报错后才补的）
+    # 自检原来完全不碰 .raw，于是「打包版读 .raw 报错」这个 bug
+    # 一路漏到了用户手上。msconvert 是外部程序，PyInstaller 管不到，
+    # 调用方式错了只能靠真的验一次才能发现。
+    #
+    # 注意这里**检查命令构造**而不是真的去转换：安装包里不带 .raw 样本，
+    # 用户机器上也不一定装了 msconvert。但命令构造错了（本次 bug 就是
+    # 把 ".mzXML" 当裸参数传）是可以静态查出来的 —— 只要验证
+    # 「输出格式是 -- 开头的开关」「找产物的扩展名和开关一致」这两条。
+    print("\n[3/4] 外部依赖（可选）")
+
+    def _t_msconv():
+        import spectra
+        import os as _os
+        import tempfile
+        tmp = _os.path.join(tempfile.gettempdir(), "_mp_selftest")
+        cmd = spectra.build_msconvert_cmd("msconvert.exe", "in.raw", tmp)
+
+        # ① 必须有输出格式开关，且必须是 -- 开头
+        flags = [c for c in cmd if c in ("--mzML", "--mzXML", "--mz5")]
+        if not flags:
+            raise RuntimeError(
+                "msconvert 命令里没有输出格式开关（--mzML/--mzXML）。"
+                "把扩展名当裸参数传会被 msconvert 忽略，静默走默认格式，"
+                f"然后按错误扩展名找产物就会报「找不到」。当前：{cmd}"
+            )
+
+        # ② 开关和找产物的扩展名必须对得上
+        #    （这次 bug 的另一半：产出 mzML 却按 mzXML 找）
+        flag = flags[0]
+        want = {"--mzML": ".mzML", "--mzXML": ".mzXML", "--mz5": ".mz5"}[flag]
+        if want != spectra.MS_OUT_EXT:
+            raise RuntimeError(
+                f"格式开关是 {flag}（产出 {want}），"
+                f"但代码按 {spectra.MS_OUT_EXT} 找产物 —— 必然找不到"
+            )
+
+        exe = spectra.find_msconvert()
+        if not exe:
+            return (
+                f"命令构造正确（{flag}）；未安装 ProteoWizard"
+                "（只在读 .raw/.wiff 时需要，不影响 mzXML/mzML）"
+            )
+        return f"命令构造正确（{flag}），msconvert 已安装：{exe}"
+
+    check("msconvert（.raw 转换）", _t_msconv)
+
+    # ---- ④ 界面 ----
+    print("\n[4/4] 界面")
 
     def _t_window():
         w = MainWindow()
