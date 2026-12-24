@@ -507,7 +507,159 @@ ok("柱效差的宽真实峰（两头回基线）不判污染",
 
 print()
 print("=" * 78)
-print("11. 内置自检（会被打包版 --selftest 调用）")
+print("11. 全 RT 都有响应（泰哥 2026-12-24 定：这条独立成立，优先于形态）")
+print("=" * 78)
+
+# 🚨 这一节守的是什么
+# ================
+# 泰哥的原话：
+#   「只要是全 RT 或者大部分 RT 都有响应的，一定要提出来是背景或者污染，
+#     这会给我们分析者一个初步的警示作用，这个峰不是正常的化合物，
+#     这样就够了。」
+#
+# 这句话把判据的**性质**改了：它不要求「形态像污染」（med 高、基线抬起），
+# 也不要求「库里有身份」。它只要求一件事 —— **信号不依赖色谱保留**。
+# 物理依据：化合物要在柱上保留才会被洗脱，信号只能出现在一段有限时间窗里。
+#
+# 所以这一节最重要的不是「能抓到」，而是**反向对照能不能挡住**：
+# 真实高丰度代谢物的噪底也铺满全程（detect 一样是 94%），
+# 但它的两端只有 2e5 —— 那是低于检测限的噪声偶尔越线，不是「有响应」。
+# 如果这组对照守不住，这条判据就会把真实代谢物全打成污染。
+
+
+def mk_full_rt(base=1.5e7, hump=3.0e9, lo=0.30, hi=0.75, n=100):
+    """102.1280 那种剖面：底噪铺满全程 + 中段鼓成一个巨大的宽包。
+
+    照实测来造：
+        峰顶 3.03e9，两端中位 1.57e7  →  edge_frac 只有 0.005
+        但 1.57e7 在 XIC 图上就是一条**看得见的基线**
+    这正是「相对比值会被巨峰毁掉」的现场。
+    """
+    pts = []
+    for i in range(n):
+        x = i / (n - 1)
+        v = base
+        if lo <= x <= hi:
+            v = base + hump * (np.sin(np.pi * (x - lo) / (hi - lo)) ** 1.4)
+        pts.append((i * 0.1, float(v)))
+    return mk_eic(pts, rt_at_max=pts[int(n * 0.52)][0])
+
+
+e_full = mk_full_rt()
+sh_full = P.eic_shape(e_full)
+
+ok("贯穿全程：几乎每张扫描都测得到",
+   sh_full["detect_rate"] >= 0.90,
+   f"det = {sh_full['detect_rate']*100:.0f}%")
+ok("两端有实打实的信号（不是噪底）",
+   sh_full["edge_level"] >= 1e7,
+   f"edge_level = {sh_full['edge_level']:.1e}")
+ok("但「两端/峰顶」这个比值极小（正是它不可用的原因）",
+   sh_full["edge_frac"] < 0.01,
+   f"edge_frac = {sh_full['edge_frac']*100:.2f}% "
+   f"（峰顶 {sh_full['imax']:.1e}，两端 {sh_full['edge_level']:.1e}）")
+
+r20 = P.judge(e_full, hits=[{"name": "TEA"}])
+check("全 RT 响应 + 库命中 → 污染", r20["verdict"], "pollute")
+ok("并且打上 full_rt 标记", r20["full_rt"] is True, str(r20["full_rt"]))
+ok("3e9 的巨峰也能成立（不因为峰大就失效）",
+   r20["full_rt"] and sh_full["imax"] > 1e9, f"峰顶 {sh_full['imax']:.1e}")
+
+r21 = P.judge(e_full, hits=[])
+check("全 RT 响应但库里没身份 → 可疑（不越权判死）",
+      r21["verdict"], "suspect")
+ok("措辞仍是「可能」而不是「就是」",
+   any("可能" in x for x in r21["reasons"]),
+   "／".join(x[:24] for x in r21["reasons"][:1]))
+
+_joined = " ".join(r20["reasons"])
+ok("结论说了「贯穿整条梯度」这件事",
+   "贯穿" in _joined or "整条梯度" in _joined, _joined[:40])
+ok("用绝对强度说话（1.5e+07 这种，不是百分比）",
+   "e+07" in _joined or "e+0" in _joined, "")
+ok("给了物理依据（保留行为）",
+   "保留" in _joined, "")
+ok("给了可操作的下一步（查空白）",
+   any("空白" in x for x in r20["reasons"]), "")
+
+# ⚠️ 优先级：102.1280 同时满足 gradient_follow，但应该报 full_rt
+#    两条都成立时，说「不依赖保留」比说「跟着梯度爬」更根本。
+ok("与梯度跟随型重叠时，报的是 full_rt（更根本的那条）",
+   r20["full_rt"] and r20["gradient_like"], 
+   f"full_rt={r20['full_rt']} gradient_like={r20['gradient_like']}")
+
+# ── 反向对照 ①：真实高丰度代谢物，噪底铺满全程但两端很低 ──────
+# 实测 QC 缬氨酸 118.0863：峰顶 2.6e8、detect 94%、两端只有 2.1e5。
+# 这是真实代谢物，**绝不能**因为 detect 高就被打成污染。
+e_val = []
+for i in range(100):
+    x = i / 99.0
+    v = 2.1e5                              # 低于检测限的噪底
+    v += 2.6e8 * np.exp(-((x - 0.46) ** 2) / (2 * 0.045 ** 2))
+    e_val.append((i * 0.1, float(v)))
+e_val = mk_eic(e_val, rt_at_max=4.6)
+sh_val = P.eic_shape(e_val)
+r22 = P.judge(e_val, hits=[])
+ok("反向对照①：真实代谢物 detect 也接近满，但两端只有噪底",
+   sh_val["detect_rate"] >= 0.85 and sh_val["edge_level"] < 1e7,
+   f"det = {sh_val['detect_rate']*100:.0f}%  "
+   f"edge = {sh_val['edge_level']:.1e}")
+ok("反向对照①：所以不判污染（edge_level 门槛挡住了）",
+   r22["verdict"] != "pollute" and r22["full_rt"] is False,
+   f"{r22['verdict']}  full_rt={r22['full_rt']}")
+
+# ── 反向对照 ②：中间有峰，但首尾真空 ──────────────────────
+# 上面那条靠的是「峰太大把噪底比下去」，这一条直接首尾为 0，
+# 证明门槛不是靠强度差偶然成立的。
+e_mid = []
+for i in range(100):
+    x = i / 99.0
+    v = 0.0 if (x < 0.25 or x > 0.72) else 1.0e8 * np.sin(
+        np.pi * (x - 0.25) / 0.47) ** 0.8
+    e_mid.append((i * 0.1, float(v)))
+e_mid = mk_eic(e_mid, rt_at_max=4.85)
+sh_mid = P.eic_shape(e_mid)
+r23 = P.judge(e_mid, hits=[{"name": "anything"}])
+ok("反向对照②：首尾真的没信号 → 不算全 RT 响应",
+   r23["full_rt"] is False,
+   f"det = {sh_mid['detect_rate']*100:.0f}%  "
+   f"edge = {sh_mid['edge_level']:.1e}")
+ok("反向对照②：这种宽包不会被误判成污染",
+   r23["verdict"] != "pollute", r23["verdict"])
+
+# ── 反向对照 ③：两端各有一段持续响应，中间断开 ──────────────
+# 这一条验的不是「能不能抓到」，而是**判据在说什么**：
+# full_rt 只回答「响应是否依赖保留」，**不问中间连不连续**。
+# 两端各有一段、中间断开，照样说明这个信号不是在这个梯度下被洗出来的。
+#
+# ⚠️ 两个坑都踩过，别再踩
+# --------------------
+# ① 峰顶放开头会被 dead_volume 先抓走（peak_pos<0.08），测不到这一支
+# ② 两端造成**高斯尖点**的话，首尾 10% 的中位数被压低，门槛不命中。
+#    这不算 bug —— edge_level 用中位数而不是最大值，正是因为
+#    「响应铺满」指的是两端各有一段**可观的持续响应**，不是两个尖点。
+e_two = []
+for i in range(100):
+    x = i / 99.0
+    if x < 0.15:                       # 开头一段，持续 ~1.3e7
+        v = 1.3e7 * (0.92 + 0.08 * np.cos(np.pi * x / 0.15))
+    elif x > 0.85:                     # 末尾一段，持续 ~1.5e7
+        v = 1.5e7 * (0.92 + 0.08 * np.sin(np.pi * (x - 0.85) / 0.15))
+    else:                              # 中间断开，只剩噪底
+        v = 2.0e5
+    e_two.append((i * 0.1, float(v)))
+e_two = mk_eic(e_two, rt_at_max=9.0)
+sh_two = P.eic_shape(e_two)
+r24 = P.judge(e_two, hits=[])
+ok("反向对照③：两端各有一段、中间断开 → 仍算「不依赖保留」",
+   r24["full_rt"] is True and r24["verdict"] != "pass",
+   f"edge={sh_two['edge_level']:.1e} → "
+   f"{r24['verdict']}  full_rt={r24['full_rt']}")
+
+
+print()
+print("=" * 78)
+print("12. 内置自检（会被打包版 --selftest 调用）")
 print("=" * 78)
 
 try:

@@ -3275,7 +3275,9 @@ class MainWindow(QMainWindow):
         # 得在表格上方先说清这是假设性结论。
         _pv = (res.get("_pollution") or {}).get("verdict")
         _pinfo = res.get("_pollution") or {}
-        _podd = bool(_pinfo.get("too_wide") or _pinfo.get("gradient_like"))
+        _podd = bool(_pinfo.get("too_wide") or _pinfo.get("gradient_like")
+                     or _pinfo.get("full_rt"))
+        _pfull = bool(_pinfo.get("full_rt"))
         if _pv == "pollute":
             self.cand_hint.setText(
                 "⚠ 干扰诊断认为这个峰可能是背景污染。下面这些分子式，"
@@ -3290,6 +3292,17 @@ class MainWindow(QMainWindow):
                 "参考价值有限。")
             self.cand_hint.setStyleSheet(
                 f"color:{POLLUTE_STYLE['early'][0]};")
+        elif _pfull:
+            # 全 RT 有响应但库里没有身份（2026-12-24）
+            # ------------------------------------
+            # 这一档的说法要比「形状异常」更明确：不是形状怪，
+            # 是**这个信号贯穿了整条梯度**，说明它不依赖色谱保留。
+            self.cand_hint.setText(
+                "⚠ 这个信号贯穿了整条梯度（首尾都还有响应），"
+                "可能不是正常的化合物。下面这些分子式是在「假设它真的是"
+                "样品成分」的前提下推出来的 —— 先看左侧的诊断卡片。")
+            self.cand_hint.setStyleSheet(
+                f"color:{POLLUTE_STYLE['suspect'][0]};")
         elif _podd:
             # 形状异常但还没定案的 suspect（2026-12-24）
             # --------------------------------------
@@ -3358,7 +3371,13 @@ class MainWindow(QMainWindow):
         # 状态栏再报「低可信 34 分」就是第三套口径，又回去了。
         _pol2 = res.get("_pollution") or {}
         _odd2 = bool(_pol2.get("too_wide") or _pol2.get("gradient_like"))
-        if _pol2.get("verdict") in ("pollute", "early") or _odd2:
+        _full2 = bool(_pol2.get("full_rt"))
+        if _pol2.get("verdict") in ("pollute", "early") or _odd2 or _full2:
+            if _full2 and _pol2.get("verdict") == "suspect":
+                self._set_status(
+                    "这个信号贯穿了整条梯度，可能不是正常的化合物 —— "
+                    "先看左侧的诊断卡片。")
+                return
             if _odd2 and _pol2.get("verdict") == "suspect":
                 self._set_status(
                     "这个信号的形状可能不正常（不像单个化合物的峰），"
@@ -3473,9 +3492,16 @@ class MainWindow(QMainWindow):
         # 所以这两种形状异常也走「不打分」，但不改徽章口径 ——
         # 它毕竟还是 suspect，不是已经判定的污染，说「先看污染诊断」
         # 太重了。徽章写「先看形状」，把解释交给评分板。
+        #
+        # 🚨 full_rt 那一档另有说法（2026-12-24 泰哥定）
+        # -----------------------------------------
+        # 「全 RT 都有响应」不是「形状怪」，而是**信号贯穿整条梯度**，
+        # 说明它不依赖色谱保留。徽章写「先看覆盖」更准确 ——
+        # 这是位置/覆盖度的证据，不是形状的证据。
         _odd_shape = bool(_pol.get("too_wide") or _pol.get("gradient_like"))
+        _full_rt = bool(_pol.get("full_rt"))
 
-        if _v in ("pollute", "early") or _odd_shape:
+        if _v in ("pollute", "early") or _odd_shape or _full_rt:
             if _v == "pollute":
                 self.rel_badge.setText("先看污染诊断")
                 self.score_board.set_blocked(
@@ -3491,6 +3517,15 @@ class MainWindow(QMainWindow):
                     "峰顶落在死体积区，更像随流动相一起冲出来的东西，"
                     "不是柱上分离出来的成分。\n\n"
                     "先看下面的位置诊断卡片。")
+            elif _full_rt:
+                self.rel_badge.setText("先看覆盖")
+                self.score_board.set_blocked(
+                    "这次不打分。\n\n"
+                    "这个信号贯穿了整条梯度 —— 首尾都还有实打实的响应。"
+                    "化合物要在柱上保留才会被洗脱，信号只能出现在一段有限的"
+                    "时间窗里，所以它更可能是背景而不是样品成分。\n\n"
+                    "这时候「分子式推得准不准」已经不是主要问题了。"
+                    "先看下面的诊断卡片。")
             else:
                 # suspect + 形状异常：分数同样不该出现
                 self.rel_badge.setText("先看形状")
@@ -3701,6 +3736,16 @@ class MainWindow(QMainWindow):
         label = {"pollute": "pollution", "suspect": "suspect",
                  "early": "early"}.get(verdict, "pass")
         color, bg, title = POLLUTE_STYLE[label]
+
+        # 🚨 full_rt 要换标题（2026-12-24 看截图发现）
+        # --------------------------------------
+        # 「? 这个峰有些可疑」这个说法是给「形态不太典型」准备的。
+        # 但全 RT 响应不是「有点可疑」，它是一条很硬的观察 ——
+        # 信号不依赖保留，这本身就足以让人先别往下看分子式。
+        # 沿用原来的标题会把这件事说轻了。
+        if info.get("full_rt") and verdict == "suspect":
+            title = "⚠ 这个峰贯穿了整条梯度"
+
         self.pollute_card.setStyleSheet(
             f"#polluteCard {{ background:{bg}; border:1px solid {color}44;"
             f" border-radius:10px; }}"
@@ -3729,8 +3774,28 @@ class MainWindow(QMainWindow):
                      and float(_shape.get("med_ratio") or 1) < 0.12
                      and float(_shape.get("w50_frac") or 0) >= 0.08
                      and float(_shape.get("w10_frac") or 0) >= 0.20)
+        _full = bool(info.get("full_rt"))
 
-        if verdict == "pollute" and hit:
+        if _full and verdict in ("pollute", "suspect"):
+            # 🚨 「全 RT 有响应」值得单独一套说法（2026-12-24 泰哥定）
+            # ------------------------------------------------
+            # 这一类的证据不是「形状怪」，而是**信号不依赖色谱保留**。
+            # 这比形状更根本，所以放最前面说，而不是埋在理由里。
+            #
+            # ⚠️ 结论句必须短（2026-12-24 看渲染图发现）
+            # --------------------------------------
+            # 第一版把「首尾都有响应 + 化合物要在柱上保留才会被洗脱 +
+            # 信号不该铺满全程」也写进了结论句，结果下面 reasons 里
+            # 同样的意思又说了一遍，整张卡片读起来在绕圈。
+            # 分工定死：**结论句只下判断，证据全部交给 reasons。**
+            if hit:
+                lines.append(
+                    f"<b>这个信号贯穿了整条梯度，可能不是正常的化合物。</b> "
+                    f"它和干扰库里的「{_esc(hit.get('name',''))}」对得上。")
+            else:
+                lines.append(
+                    "<b>这个信号贯穿了整条梯度，可能不是正常的化合物。</b>")
+        elif verdict == "pollute" and hit:
             lines.append(
                 f"<b>这个 m/z 很可能是背景污染，而不是样品成分。</b> "
                 f"它和干扰库里的「{_esc(hit.get('name',''))}」对得上。")
@@ -3768,7 +3833,32 @@ class MainWindow(QMainWindow):
         # 两条规则：
         #   ① 结论句里已经有「库」，理由里带「库」的就是重复的
         #   ② 理由里出现了结论句的关键判断词（如「没在色谱柱上保留」），也是重复
+        #
+        # 🚨 full_rt 的过滤规则不一样，别照抄（2026-12-24）
+        # --------------------------------------------
+        # 结论句已经说了「贯穿了整条梯度」。full_rt 的 reasons[0] 里
+        # 带着具体数字（100% 的扫描、首尾 1.5e+07）—— **这个数字不能删**，
+        # 它是用户唯一能自己复核的实测量。所以不能整条滤掉，
+        # 而是把和结论句重合的那半句「这个信号贯穿了整条梯度：」摘掉，
+        # 只留下数值部分。
         reasons = list(info.get("reasons") or [])
+        if _full and reasons:
+            _r0 = reasons[0]
+            # ① 结论句已经说了「贯穿了整条梯度」，这个开头是重复的
+            for _dup in ("这个信号贯穿了整条梯度：", "这个信号贯穿了整条梯度,"):
+                if _r0.startswith(_dup):
+                    _r0 = _r0[len(_dup):].strip()
+                    break
+            # ② hit 存在时结论句也说了「和 xxx 对得上」，
+            #    理由末尾那半句「m/z 还对上了干扰库里的「TEA」」同理
+            #    （2026-12-24 看 fullrt_tea 截图发现整张卡片同一件事说了三遍）
+            if hit:
+                _cut = _r0.find("m/z 还对上了干扰库里的")
+                if _cut < 0:
+                    _cut = _r0.find("m/z 还对上了")
+                if _cut > 0:
+                    _r0 = _r0[:_cut].rstrip("，, 。")
+            reasons[0] = _r0
         if hit and verdict == "pollute":
             reasons = [r for r in reasons if "库" not in r]
         if verdict == "early":
@@ -4432,6 +4522,28 @@ def _selftest() -> int:
         # 多一项弱证据反而压低总分，正是「短板优先」的设计意图。
         return f"{res.get('top_formula')} {g['total']} 分（手填同位素，两项证据）"
     check("推断 + 评分", _t_grade)
+
+    def _t_pollution():
+        """污染判定能否真的跑起来、四类判据是否都还分得开。
+
+        🚨 为什么必须查（2026-12-24）
+        --------------------------
+        pollution.py 是纯计算模块，**坏了不会报错**：判据里某个门槛
+        写错、或者某一类分支被误删，程序照常跑、界面照常显示，只是
+        结论变成错的。这种失效靠「能不能 import」完全查不出来。
+
+        上一版就吃过这个亏的反面：自检只测了老两类判据，
+        梯度跟随型是后来加的、不在自检里，打包版出现过
+        「自检全过但功能失效」。
+
+        所以这里调 pollution._selftest()，它内部造了四类 EIC：
+            污染型 / 真实型 / 梯度跟随型 / 全RT响应型
+        并且**成对**验证了「全RT抓得到」和「噪底挡得住」——
+        后者若失效，真实代谢物会被大面积误判成污染。
+        """
+        import pollution as _pl
+        return _pl._selftest()
+    check("污染判定（四类判据）", _t_pollution)
 
     # ---- ③ 外部依赖：.raw 转换 ----
     # 🚨 加这一段的原因（2026-12-24 泰哥实测报错后才补的）

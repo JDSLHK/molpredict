@@ -5,6 +5,10 @@ dist/
 # 就不能让 PyInstaller 去删它，改用 --distpath 指定新目录）
 build_new/
 dist_new/
+build_v112/
+dist_v112/
+build_v112b/
+dist_v112b/
 
 # Python
 __pycache__/
