@@ -11,6 +11,8 @@ build_v112b/
 dist_v112b/
 build_v113/
 dist_v113/
+build_v114/
+dist_v114/
 
 # Python
 __pycache__/

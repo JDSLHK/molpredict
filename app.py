@@ -3864,7 +3864,16 @@ class MainWindow(QMainWindow):
         if verdict == "early":
             reasons = [r for r in reasons if "没在色谱柱上保留" not in r]
         if reasons:
-            lines.append("<br>".join(_esc(r) for r in reasons[:3]))
+            # 🚨 full_rt 要显示全部理由，不能砍到 3 条（2026-12-24）
+            # ------------------------------------------------
+            # full_rt 有 4 条理由，第 3 条是「背景和真峰可能叠在同一个 m/z 上」
+            # —— 那是这条判据的根本局限，用户确认过鉴定结果时会拿它反驳，
+            # 砍掉就等于不解释。用 [:3] 会把它挤到第 4 位而删掉。
+            #
+            # ⚠️ 别为了省版面砍这条：界面可以长，但不能让用户以为
+            #    软件在否定他已经验证过的结论。
+            _keep = 4 if _full else 3
+            lines.append("<br>".join(_esc(r) for r in reasons[:_keep]))
 
         # ③ 库命中的详细归属
         if hit:
