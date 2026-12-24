@@ -552,7 +552,7 @@ ok("贯穿全程：几乎每张扫描都测得到",
    sh_full["detect_rate"] >= 0.90,
    f"det = {sh_full['detect_rate']*100:.0f}%")
 ok("两端有实打实的信号（不是噪底）",
-   sh_full["edge_level"] >= 1e7,
+   sh_full["edge_level"] >= 5e5,
    f"edge_level = {sh_full['edge_level']:.1e}")
 ok("但「两端/峰顶」这个比值极小（正是它不可用的原因）",
    sh_full["edge_frac"] < 0.01,
@@ -601,12 +601,56 @@ e_val = mk_eic(e_val, rt_at_max=4.6)
 sh_val = P.eic_shape(e_val)
 r22 = P.judge(e_val, hits=[])
 ok("反向对照①：真实代谢物 detect 也接近满，但两端只有噪底",
-   sh_val["detect_rate"] >= 0.85 and sh_val["edge_level"] < 1e7,
+   sh_val["detect_rate"] >= 0.85 and sh_val["edge_level"] < 5e5,
    f"det = {sh_val['detect_rate']*100:.0f}%  "
    f"edge = {sh_val['edge_level']:.1e}")
 ok("反向对照①：所以不判污染（edge_level 门槛挡住了）",
    r22["verdict"] != "pollute" and r22["full_rt"] is False,
    f"{r22['verdict']}  full_rt={r22['full_rt']}")
+
+# ── 正向对照 ④：弱背景（8e5），夹在 5e5 与旧门槛 1e7 之间 ─────────
+# 🚨 这一条是 2026-12-24 降门槛的**唯一目的**，必须单独验
+# ------------------------------------------------------
+# 泰哥给的仪器基准：「3E6 是个比较低的峰高水平，5E5 以下基本都是噪音」。
+# 旧门槛 1e7 比 3e6 还高三倍多，意味着 5e5~1e7 这一整段的贯穿型背景
+# 全被漏掉。而这一档恰恰最难自己发现：强度不起眼，容易被当成噪底，
+# 但它铺满全程 —— 正是最该警示的那种。
+#
+# 实测依据：QC 的 114.0662（edge=1.8e6）和 237.1965（edge=5.6e5）
+# 都是这个量级。查过它们的十段剖面，全是一条平坦的基线上面叠一个峰，
+# 和 102.1280 同构，本来就该警示。
+e_faint = []
+for i in range(100):
+    x = i / 99.0
+    v = 8.0e5                                   # 弱，但远高于 5e5
+    if 0.35 <= x <= 0.70:
+        v += 6.0e7 * (np.sin(np.pi * (x - 0.35) / 0.35) ** 1.2)
+    e_faint.append((i * 0.1, float(v)))
+e_faint = mk_eic(e_faint, rt_at_max=5.25)
+sh_faint = P.eic_shape(e_faint)
+r25 = P.judge(e_faint, hits=[])
+ok("弱背景：两端 8e5（高于 5e5、低于旧门槛 1e7）",
+   5e5 <= sh_faint["edge_level"] < 1e7,
+   f"edge = {sh_faint['edge_level']:.1e}")
+ok("弱背景也被判 full_rt（旧门槛 1e7 会漏掉这一档）",
+   r25["full_rt"] is True,
+   f"{r25['verdict']}  full_rt={r25['full_rt']}")
+
+# ── 反向对照 ⑤：真正的噪底（2e5），必须挡住 ──────────────────
+# 5e5 这条线以下的不能算「可观响应」，否则整份数据全是背景。
+e_noise = []
+for i in range(100):
+    x = i / 99.0
+    v = 2.0e5
+    if 0.40 <= x <= 0.62:
+        v += 5.0e7 * (np.sin(np.pi * (x - 0.40) / 0.22) ** 1.0)
+    e_noise.append((i * 0.1, float(v)))
+e_noise = mk_eic(e_noise, rt_at_max=5.1)
+sh_noise = P.eic_shape(e_noise)
+r26 = P.judge(e_noise, hits=[])
+ok("反向对照⑤：两端 2e5（低于 5e5 噪音线）→ 不算 full_rt",
+   r26["full_rt"] is False,
+   f"edge = {sh_noise['edge_level']:.1e}  {r26['verdict']}")
 
 # ── 反向对照 ②：中间有峰，但首尾真空 ──────────────────────
 # 上面那条靠的是「峰太大把噪底比下去」，这一条直接首尾为 0，
