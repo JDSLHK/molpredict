@@ -7,10 +7,10 @@
   3. 异常处理 —— 文件不存在/没这个 m/z 时必须优雅降级
 """
 
-import sys, io, os, random
+import sys, io, os, random, re
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 
-import core, solve
+import core, solve, spectra
 
 PASS = FAIL = 0
 
@@ -312,6 +312,39 @@ check("认不出的错误原样返回",
 check("ReaderFail 给出可操作建议",
       "ProteoWizard" in spectra.explain_error(
           "[ReaderFail] don't know how to read X.raw"), True)
+
+# ── 启动 msconvert 不许弹黑框（2026-12-24 泰哥反馈）──
+# 🚨 这个测试守的是什么
+# 用户截图里，转换一开始就多出一个标题为「E:\programs\ProteoWizard\
+# msconvert.exe」的窗口，里面全黑。原因是 msconvert 是控制台子系统程序，
+# 从 GUI 进程启动时 Windows 必须给它一个控制台 —— 就新建了一个窗口；
+# 而它的 stdout 被我们接到管道的，控制台收不到字节，所以是空的。
+#
+# 实测对照（pythonw 当无控制台父进程，跑真实 msconvert）：
+#     不加 flag  → 出现窗口 ["E:\programs\ProteoWizard\msconvert.exe"]，9.1s
+#     加 flag    → 无窗口，8.6s
+#
+# 这里只能静态检查（真跑一次转换要 8 秒，不适合塞进常规回归）；
+# 动态验证已经在打包版上手工做过一遍。
+print()
+print("── 启动子进程不弹窗口 ──")
+
+check("Windows 上有 CREATE_NO_WINDOW 常量",
+      getattr(spectra, "_CREATE_NO_WINDOW", None) is not None, True)
+
+if sys.platform == "win32":
+    check("常量值正确（0x08000000）",
+          spectra._CREATE_NO_WINDOW, 0x08000000)
+
+_src_popen = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "spectra.py"), encoding="utf-8").read()
+# 定位 _run_msconvert 里的 Popen 调用，确认它真的带了这个 flag
+_m = re.search(r"proc = subprocess\.Popen\((.*?)\n    \)", _src_popen, re.S)
+check("_run_msconvert 里能找到 Popen 调用", _m is not None, True)
+check("Popen 带了 creationflags",
+      "creationflags=" in (_m.group(1) if _m else ""), True)
+check("creationflags 用的是 _CREATE_NO_WINDOW",
+      "_CREATE_NO_WINDOW" in (_m.group(1) if _m else ""), True)
 
 
 print()

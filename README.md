@@ -2,7 +2,7 @@
 
 > **只填一个 m/z，剩下的交给它。** 选一份 `.raw` / `.mzXML` / `.mzML`，同位素、二级谱碎片、RDBE 全部自动算好，你直接看结论。
 
-**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.4-win64.zip`（42.5 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
+**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.5-win64.zip`（42.5 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
 
 ---
 
@@ -192,7 +192,7 @@
 
 ### 用打包版（推荐）
 
-1. 从 [Releases](../../releases/latest) 下载 `MolPredict-v1.0.4-win64.zip`
+1. 从 [Releases](../../releases/latest) 下载 `MolPredict-v1.0.5-win64.zip`
 2. 解压到任意目录（**不要只把 exe 拖出来**，`_internal/data/` 要跟它在一起）
 3. 双击 `MolPredict.exe`
 
@@ -225,6 +225,8 @@
 点确定后有进度条，转到哪一张谱、用了多久都看得见，随时可以取消：
 
 ![转换进度](docs/screenshots/08_convert_progress.png)
+
+转换全程不会跳出别的窗口。`msconvert` 是命令行程序，早先版本会让它在屏幕上多开一个全黑的控制台窗口（它的输出被接到进度条上了，窗口里什么都没有），现在不会了。
 
 **同一个文件、同一个目录只转一次。** 转换结果会留在你指定的位置，下次再选这个文件直接用，不用再等。缓存放在系统临时目录的 `MolPredict_convert` 下，超过一周没碰过的自动清掉。
 

@@ -32,6 +32,37 @@ MSCONVERT_CANDIDATES = [
 
 SUPPORTED_EXT = (".raw", ".mzxml", ".mzml", ".wiff")
 
+# ── 启动 msconvert 时别弹那个黑框（2026-12-24 泰哥反馈）──────────────
+# 🚨 现象：转换一开始，屏幕上多出一个标题为「E:\programs\ProteoWizard\
+#    msconvert.exe」的窗口，里面**全黑**，什么也没有，还能最小化/关闭。
+#
+# 为什么会有这个窗口
+# -----------------
+# msconvert.exe 是**控制台子系统程序**（PE 头里 Subsystem = CONSOLE）。
+# 从 MolPredict.exe 这种 GUI 子系统进程里用 Popen 启动它时，Windows 必须
+# 给它一个控制台 —— 于是新建一个窗口。
+#
+# 为什么是全黑的
+# -------------
+# 我们把它的 stdout/stderr 都接到了 PIPE 上，控制台收不到任何字节，
+# 所以是空的。用户看到一个纯黑窗口，比看到有输出的窗口更让人以为坏了。
+#
+# 为什么用 CREATE_NO_WINDOW 而不是 STARTUPINFO(SW_HIDE)
+# -----------------------------------------------------
+# SW_HIDE 只是「创建后立刻藏起来」，窗口仍会被创建、仍会在任务栏闪一下，
+# 而且子进程可以用 ShowWindow 把自己再显出来。CREATE_NO_WINDOW 是让
+# 系统**根本不创建**控制台窗口，更彻底。两个一起用也没坏处，这里只用前者
+# 是为了少一层结构体。
+#
+# 非 Windows 平台这个常量不存在，给 0（Popen 认得 0 = 无特殊标志）。
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# Windows 上还要显式告诉系统「别用这个父进程的控制台」。
+# DETACHED_PROCESS 会让子进程完全没有控制台，但那样某些程序会以为自己
+# 是服务而改变行为；CREATE_NO_WINDOW 是微软给 GUI 程序调命令行工具时的
+# 推荐做法，保留控制台对象（只是不显示），行为最接近手动在 cmd 里跑。
+
+
 
 class SpectrumUnavailableError(Exception):
     """读不到谱图数据时抛这个，界面层显示 message。"""
@@ -344,6 +375,9 @@ def _run_msconvert(cmd: list, progress=None, timeout: float = 1800.0,
     should_stop: 可选回调，返回 True 就杀掉进程、抛「已取消」。
                  大文件转换可能几分钟，不给取消按钮说不过去。
     """
+    # ⚠️ creationflags 必须给（2026-12-24）
+    # 不给的话 Windows 会给 msconvert 新建一个纯黑的控制台窗口 ——
+    # 因为 stdout/stderr 都接到管道了，窗口里一个字都没有，看着像卡死。
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -352,6 +386,7 @@ def _run_msconvert(cmd: list, progress=None, timeout: float = 1800.0,
         encoding="utf-8",
         errors="replace",
         bufsize=0,
+        creationflags=_CREATE_NO_WINDOW,
     )
 
     lines: list[str] = []
