@@ -2,7 +2,7 @@
 
 > **只填一个 m/z，剩下的交给它。** 选一份 `.raw` / `.mzXML` / `.mzML`，同位素、二级谱碎片、RDBE 全部自动算好，你直接看结论。
 
-**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.3-win64.zip`（42.5 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
+**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.4-win64.zip`（42.5 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
 
 ---
 
@@ -192,7 +192,7 @@
 
 ### 用打包版（推荐）
 
-1. 从 [Releases](../../releases/latest) 下载 `MolPredict-v1.0.3-win64.zip`
+1. 从 [Releases](../../releases/latest) 下载 `MolPredict-v1.0.4-win64.zip`
 2. 解压到任意目录（**不要只把 exe 拖出来**，`_internal/data/` 要跟它在一起）
 3. 双击 `MolPredict.exe`
 
@@ -212,15 +212,29 @@
 
 ![转换确认](docs/screenshots/07_convert_confirm.png)
 
+**这个框会跟着你填的路径变。** 转换结果在哪个目录，判定就在哪个目录做：
+
+| 你填的输出位置 | 按钮 | 意思 |
+|---|---|---|
+| 里面已经有这个文件的转换结果 | 使用这份结果 | 直接读，不重转 |
+| 换成另一个目录 | 开始转换 | 真的往新目录里转一份 |
+| 别处有旧结果、当前目录是空的 | 开始转换 + 用上次的结果 | 想换位置就转，想省时间就用旧的 |
+
+改成别的目录，标题、按钮、磁盘占用会一起变。不会出现「填了新路径、按钮还是『使用这份结果』、点了却用了旧文件」这种事。
+
 点确定后有进度条，转到哪一张谱、用了多久都看得见，随时可以取消：
 
 ![转换进度](docs/screenshots/08_convert_progress.png)
 
-**同一个 `.raw` 只转一次。** 转换结果会留下来，下次再选这个文件直接用，不用再等。缓存放在系统临时目录的 `MolPredict_convert` 下，超过一周没用的自动清掉。
+**同一个文件、同一个目录只转一次。** 转换结果会留在你指定的位置，下次再选这个文件直接用，不用再等。缓存放在系统临时目录的 `MolPredict_convert` 下，超过一周没碰过的自动清掉。
 
 没装 ProteoWizard 的话，确认框会直接说清楚缺什么、去哪儿补，也可以现场指定 `msconvert.exe` 的位置：
 
 ![缺少 msconvert](docs/screenshots/09_convert_missing.png)
+
+上次转好的结果还在别的目录时，确认框会用蓝条告诉你它在哪儿，把路径给你，用不用你定（绿条才是「当前这个位置里就有了」）：
+
+![旧结果在别处](docs/screenshots/10_convert_cached.png)
 
 ### 从源码跑
 

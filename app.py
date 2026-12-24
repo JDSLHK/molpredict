@@ -748,8 +748,17 @@ class RawConvertDialog(QDialog):
     这两件事都该让用户知道并且能改，而不是背着人偷偷做。
     出了问题（找不到 msconvert、C 盘满了）至少知道该去哪儿改哪儿。
 
-    用户勾了「记住」之后，下次直接跳过这个窗口 —— 每次选文件都弹
-    同一个框会很快变成噪音。
+    🚨 窗口的「状态」必须跟着输出位置实时变，不能固定（2026-12-24 泰哥指出）
+    ---------------------------------------------------------------------
+    第一版把「这个文件已经转换过了」做成了整个窗口的固定状态：一进来就把
+    标题改成「已经转换好了」、按钮改成「使用这份结果」、占用那栏写「无需
+    占用新空间」。然后用户在输出位置里填了一个新目录，界面**毫无反应** ——
+    按钮还是「使用这份结果」，点了就真去用旧缓存，输出位置那个输入框等于
+    装饰。泰哥就是踩这个：他想重新转到 testdata 下，发现「不让选」。
+
+    根因是把「有缓存」当成了文件的属性，其实它是「**这个输出目录里**有没有
+    成品」的属性。换目录就是要转。所以现在四个状态全部由 _refresh_state()
+    按当前输入框内容现算，任何一处改动都会重新判断。
     """
 
     def __init__(self, src: str, parent=None):
@@ -763,7 +772,10 @@ class RawConvertDialog(QDialog):
         self.result_msconvert = ""
         self.result_out_dir = ""
         self.remember = False
-        self._cached = False
+        # 这个文件已有的转换结果（可能不在当前输出位置下），空串表示没有
+        self._cached_elsewhere = ""
+        # 点「使用上次的结果」时置真 —— 让调用方知道别按输出位置去算路径
+        self.use_cached = False
 
         try:
             self.size = os.path.getsize(src)
@@ -852,10 +864,9 @@ class RawConvertDialog(QDialog):
         self.disk_lbl.setWordWrap(True)
         grid.addWidget(self.disk_lbl, r, 1)
         v.addLayout(grid)
+        self.disk_row = r
 
-        # ── 已转换过的提示条 ──
-        # 有缓存时把整个窗口的语义从「要转了，确认一下」改成「转过了，确认用这份」。
-        # 不加这条，用户看到「开始转换」会以为又要等 7 秒，干脆去别处转好了再来。
+        # ── 状态提示条（绿=已就绪 / 蓝=别处有旧结果）──
         self.cached_lbl = QLabel()
         self.cached_lbl.setObjectName("dlgCached")
         self.cached_lbl.setWordWrap(True)
@@ -881,6 +892,14 @@ class RawConvertDialog(QDialog):
         cancel.setFixedWidth(90)
         cancel.clicked.connect(self.reject)
         btns.addWidget(cancel)
+        # 「用上次的结果」只在「别处有旧结果、当前输出位置却是空的」时出现。
+        # 没有这一条，用户想用旧结果就必须把输出位置手动填回去 —— 等于让他
+        # 记路径，而这正是这个软件不该干的事。
+        self.use_btn = QPushButton("用上次的结果")
+        self.use_btn.setObjectName("ghostBtn")
+        self.use_btn.clicked.connect(self._on_use_cached)
+        self.use_btn.hide()
+        btns.addWidget(self.use_btn)
         self.go = QPushButton("开始转换")
         self.go.setObjectName("goBtn")
         self.go.setDefault(True)
@@ -889,7 +908,11 @@ class RawConvertDialog(QDialog):
         v.addLayout(btns)
 
         self._prefill()
-        self._refresh_disk_hint()
+        # ⚠️ 必须在 _prefill 之后接，否则 setText 触发的那次刷新会
+        #    在控件还没建完时就开始算状态
+        self.out_edit.textChanged.connect(self._on_out_changed)
+        self.msc_edit.textChanged.connect(self._on_msc_changed)
+        self._refresh_state()
 
     # ---- 内部 ----
     @staticmethod
@@ -917,31 +940,138 @@ class RawConvertDialog(QDialog):
         #    把光标移到开头，就永远先露盘符。
         self.out_edit.setCursorPosition(0)
         self.msc_edit.setCursorPosition(0)
-        if not msc or not os.path.exists(msc):
+
+    # ---- 状态判定 ----
+    def _target_path(self) -> str:
+        """当前输出位置下，这个文件转换后应该叫什么。"""
+        out = self.out_edit.text().strip()
+        if not out:
+            return ""
+        return os.path.join(
+            out, os.path.splitext(os.path.basename(self.src))[0] + ".mzML"
+        )
+
+    @staticmethod
+    def _exists(p: str) -> bool:
+        return bool(p) and os.path.exists(p) and os.path.getsize(p) > 0
+
+    def _on_out_changed(self):
+        self.out_edit.setCursorPosition(0) if not self.out_edit.hasFocus() else None
+        self._refresh_state()
+
+    def _on_msc_changed(self):
+        if not self.msc_edit.hasFocus():
+            self.msc_edit.setCursorPosition(0)
+        self._refresh_state()
+
+    def _refresh_state(self):
+        """按当前输入框内容重新决定窗口长什么样。
+
+        四个状态，全部现算 —— 任何一处输入变了都会回到这里重新判断，
+        不会出现「按钮含义和输入框内容对不上」的情况。
+        """
+        import spectra
+
+        target = self._target_path()
+        ready = self._exists(target)          # 当前输出位置里已有成品
+        # 别处是否有旧结果（默认缓存目录下）
+        else_cache = spectra.cached_readable(self.src)
+        if else_cache and target and os.path.normcase(else_cache) == os.path.normcase(target):
+            else_cache = ""                    # 就是当前这个，不算「别处」
+        self._cached_elsewhere = else_cache or ""
+
+        msc = self.msc_edit.text().strip()
+        msc_ok = bool(msc) and os.path.exists(msc)
+
+        # ① 没装 msconvert
+        if not msc_ok:
             self._show_missing()
+            self.use_btn.setVisible(bool(self._cached_elsewhere))
+            self.cached_lbl.setVisible(bool(self._cached_elsewhere))
+            if self._cached_elsewhere:
+                self._render_cached_banner(self._cached_elsewhere, ready=False)
+            self._refresh_disk_hint()
+            return
+
+        self.warn.hide()
+
+        # ② 当前输出位置里已经有成品
+        if ready:
+            self.head.setText("这个文件已经转换好了")
+            self.sub.setText("上面这个输出位置里已经有转换结果，直接读取就行。")
+            self.est_lbl.setText(_fmt_size(self.size) + "　·　已转换过")
+            self._render_cached_banner(target, ready=True)
+            self.cached_lbl.show()
+            self.use_btn.hide()
+            self.go.setText("使用这份结果")
+            self.remember_cb.setText("以后遇到已转换的文件就不再询问")
+            self._refresh_disk_hint()
+            return
+
+        # ③ 别处有旧结果，但当前输出位置是空的 —— 要转，但给一条捷径
+        self.head.setText("这个文件要先转换成 mzML 才能读")
+        self.est_lbl.setText(
+            f"{_fmt_size(self.size)}　·　预计 {_est_seconds(self.size):.0f} 秒"
+        )
+        if self._cached_elsewhere:
+            self.sub.setText(
+                "上次在别的位置转换过这个文件。想换到上面这个位置，就点「开始转换」；"
+                "想直接用旧的，点「用上次的结果」。"
+            )
+            self._render_cached_banner(self._cached_elsewhere, ready=False)
+            self.cached_lbl.show()
+            self.use_btn.show()
+        else:
+            self.sub.setText(
+                "ProteoWizard 的 msconvert 负责转换。转换结果会缓存起来，"
+                "同一个文件再选一次就不用重转了。"
+            )
+            self.cached_lbl.hide()
+            self.use_btn.hide()
+        self.go.setText("开始转换")
+        self.remember_cb.setText("记住这些设置，以后不再询问")
+        self._refresh_disk_hint()
+
+    def _render_cached_banner(self, path: str, ready: bool):
+        """绿色（已就绪）只用于「当前输出位置里就有」；
+        蓝色表示「旧结果在别处，用不用由你决定」。"""
+        if ready:
+            self.cached_lbl.setObjectName("dlgCached")
+            self.cached_lbl.setText(
+                f"输出位置里已有结果：{_short_path(path)}"
+                f"（{_fmt_size(os.path.getsize(path))}）\n"
+                f"不用再转，直接读取即可。"
+            )
+        else:
+            self.cached_lbl.setObjectName("dlgInfo")
+            self.cached_lbl.setText(
+                f"上次转换的结果在别处：{_short_path(path)}"
+                f"（{_fmt_size(os.path.getsize(path))}）"
+            )
+        self.cached_lbl.setToolTip(path)
+        # 换 objectName 之后必须重新 polish，否则 QSS 不会重新应用，
+        # 蓝色提示条会顶着上一轮的绿底出来（Qt 的样式缓存行为）
+        self.cached_lbl.style().unpolish(self.cached_lbl)
+        self.cached_lbl.style().polish(self.cached_lbl)
+        self.cached_lbl.update()
 
     def mark_cached(self, cached_path: str):
-        """已经有现成的转换结果 → 改掉整个窗口的措辞。
+        """外部（主窗口）告知：这个文件已经转过，结果在 cached_path。
 
-        2026-12-24 加。用户在 .raw 上点「选择文件」时，如果上次已经转过，
-        再把「开始转换 / 预计 9 秒」摆在他面前是误导 ——
-        他会以为要重等一遍，或者以为缓存没用上。
+        ⚠️ 这里**不直接改界面**，只把它塞进状态机（2026-12-24）
+        ------------------------------------------------------------------
+        第一版在这里把标题、按钮、占用全改死了，结果用户一改输出路径界面
+        不跟着变（泰哥反馈的 bug）。现在它只负责先把输出位置预填到那个
+        有缓存的目录，剩下的交给 _refresh_state() —— 用户随后怎么改，
+        界面就跟到哪儿。
         """
-        self.cached_lbl.setText(
-            f"上次转换的结果还在：{_short_path(cached_path)}"
-            f"（{_fmt_size(os.path.getsize(cached_path))}）\n"
-            f"直接读取即可，不用再等一遍。"
-        )
-        self.cached_lbl.setToolTip(cached_path)
-        self.cached_lbl.show()
-        self.est_lbl.setText(_fmt_size(self.size) + "　·　已转换过")
-        self.head.setText("这个文件已经转换好了")
-        self.sub.setText("上次转换的结果还在，直接读取就行，不用再等一遍。")
-        self.disk_lbl.setText("无需占用新空间")
-        self.disk_lbl.setStyleSheet("")
-        self.go.setText("使用这份结果")
-        self.remember_cb.setText("以后遇到已转换的文件就不再询问")
-        self._cached = True
+        if not cached_path:
+            return
+        d = os.path.dirname(cached_path)
+        if d and os.path.isdir(d):
+            self.out_edit.setText(d)
+            self.out_edit.setCursorPosition(0)
+        self._refresh_state()
 
     def _show_missing(self):
         """找不到 msconvert 时的提示。
@@ -967,9 +1097,8 @@ class RawConvertDialog(QDialog):
         if p:
             self.msc_edit.setText(p)
             self.msc_edit.setCursorPosition(0)
-            if os.path.exists(p):
-                self.warn.hide()
-                self.go.setText("开始转换")
+            # setText 已经触发了 _on_msc_changed → _refresh_state，
+            # 界面状态会自己跟上，这里不用再手动改按钮文字
 
     def _pick_out(self):
         cur = self.out_edit.text().strip()
@@ -979,25 +1108,46 @@ class RawConvertDialog(QDialog):
         if d:
             self.out_edit.setText(d)
             self.out_edit.setCursorPosition(0)
-            self._refresh_disk_hint()
+            # 同上：textChanged 会触发刷新
+
+    def _on_use_cached(self):
+        """用别处的旧结果 —— 把输出位置填回去、直接确认。"""
+        p = self._cached_elsewhere
+        if not p or not os.path.exists(p):
+            self._refresh_state()
+            return
+        self.use_cached = True
+        self.result_msconvert = self.msc_edit.text().strip()
+        self.result_out_dir = os.path.dirname(p)
+        self.remember = self.remember_cb.isChecked()
+        self.ok_clicked = True
+        self._save_cfg()
+        self.accept()
 
     def _refresh_disk_hint(self):
         # 输出大小和源文件差不多（mzML 是文本+xml 头，比二进制 raw 略小或略大）
         est = self.size
         d = self.out_edit.text().strip()
         free = ""
+        color = ""
         try:
             import shutil as _sh
             if d and os.path.isdir(d):
                 u = _sh.disk_usage(d)
                 free = f"，该盘剩余 {_fmt_size(u.free)}"
                 if u.free < est * 1.2:
-                    self.disk_lbl.setStyleSheet(f"color:{C_LOW};")
-                else:
-                    self.disk_lbl.setStyleSheet("")
+                    color = C_LOW
         except Exception:
-            self.disk_lbl.setStyleSheet("")
+            pass
+        self.disk_lbl.setStyleSheet(f"color:{color};" if color else "")
         self.disk_lbl.setText(f"约 {_fmt_size(est)}（和源文件差不多大）{free}")
+
+    def _save_cfg(self):
+        cfg = QSettings("MolPredict", "MolPredict")
+        cfg.setValue("convert/msconvert", self.result_msconvert)
+        cfg.setValue("convert/outdir", self.result_out_dir)
+        cfg.setValue("convert/skip_confirm", self.remember)
+        cfg.sync()
 
     def _on_go(self):
         msc = self.msc_edit.text().strip()
@@ -1015,17 +1165,23 @@ class RawConvertDialog(QDialog):
             self.warn.show()
             return
 
+        # ⚠️ 到这里必须明确回答一个问题：这次到底转不转（2026-12-24）
+        # ------------------------------------------------------------
+        # 「当前输出位置已有成品」→ 不转，直接用（按钮文字也是这么写的）
+        # 其余情况（含：改了输出位置）→ 一定转。这一条是泰哥那个 bug 的
+        # 根因：原来按钮不管输入框里填什么都叫「使用这份结果」，
+        # 点了就走缓存，用户指定的新目录被完全忽略。
+        #
+        # 注意这里不能写 self.use_cached = False —— 那个值只由「用上次的结果」
+        # 按钮决定。这里保持默认 False，让调用方按 result_out_dir 去转换。
+        target = self._target_path()
+        self.use_cached = self._exists(target)
+
         self.result_msconvert = msc
         self.result_out_dir = out
         self.remember = self.remember_cb.isChecked()
         self.ok_clicked = True
-
-        cfg = QSettings("MolPredict", "MolPredict")
-        cfg.setValue("convert/msconvert", msc)
-        cfg.setValue("convert/outdir", out)
-        cfg.setValue("convert/skip_confirm", self.remember)
-        cfg.sync()
-
+        self._save_cfg()
         self.accept()
 
 
@@ -2035,6 +2191,12 @@ class MainWindow(QMainWindow):
             #dlgCached {{ background: #f0fdf4; border: 1px solid #86efac;
                           border-radius: 8px; color: #166534;
                           font-size: 8.5pt; padding: 9px 11px; }}
+            /* 蓝色：旧结果在别处，用不用由你决定。和绿色的「已经就绪」
+               必须区分开 —— 同一种颜色会让人以为「已经好了，点确定就行」，
+               而实际上当前选的目录里还没有东西。 */
+            #dlgInfo {{ background: #eff6ff; border: 1px solid #93c5fd;
+                        border-radius: 8px; color: #1e40af;
+                        font-size: 8.5pt; padding: 9px 11px; }}
             #dlgCheck {{ color: {MUTED}; font-size: 8.5pt; }}
             QLineEdit#dlgEdit {{
                 font-family: "{FONT_MONO}"; font-size: 8.5pt;
@@ -2106,28 +2268,46 @@ class MainWindow(QMainWindow):
         msc = cfg.value("convert/msconvert", "", type=str) or spectra.find_msconvert()
         out_dir = cfg.value("convert/outdir", "", type=str) or spectra.default_convert_dir(path)
 
-        # ① 已经转过 + 用户勾了「不再询问」→ 别打扰，直接用
-        if hit and skip and msc and os.path.exists(msc):
+        # ① 「不再询问」只在**上次用的那个目录里确实有成品**时才生效
+        # 否则用户把默认目录记成了 testdata、但那里的文件被删了，
+        # 勾过「不再询问」就再也不会弹窗，直接报「找不到产物」。
+        want_now = os.path.join(
+            out_dir, os.path.splitext(os.path.basename(path))[0] + spectra.MS_OUT_EXT
+        )
+        if skip and msc and os.path.exists(msc) and os.path.exists(want_now) \
+                and os.path.getsize(want_now) > 0:
             self._set_status("用上次转换好的结果，不用重转。")
-            return hit
+            return want_now
 
-        # ② 弹窗确认（有缓存时窗口措辞会整体变掉）
+
+        # ② 弹窗确认
+        # 注意不再调 mark_cached() 去「改掉整个窗口」—— 那个做法导致用户
+        # 改了输出位置界面不跟着变（2026-12-24 泰哥反馈）。现在对话框自己
+        # 按输入框内容判断状态，这里只把「默认建议」也就是上次用的输出目录
+        # 交给它。
         dlg = RawConvertDialog(path, self)
-        if hit:
-            dlg.mark_cached(hit)
         if dlg.exec() != QDialog.Accepted or not dlg.ok_clicked:
             return ""
 
         msc, out_dir = dlg.result_msconvert, dlg.result_out_dir
         spectra.set_msconvert_override(msc)
 
+        # 用户点了「用上次的结果」→ 直接用那个文件，不按输出位置去算
+        if dlg.use_cached:
+            cached = spectra.cached_readable(path)
+            target = os.path.join(
+                out_dir,
+                os.path.splitext(os.path.basename(path))[0] + spectra.MS_OUT_EXT,
+            )
+            for cand in (target, cached):
+                if cand and os.path.exists(cand) and os.path.getsize(cand) > 0:
+                    self._set_status("用的是上次转换的结果。")
+                    return cand
+            # 两个都没有（弹窗期间被删了）→ 落回转换流程
+
         want = os.path.join(
             out_dir, os.path.splitext(os.path.basename(path))[0] + spectra.MS_OUT_EXT
         )
-
-        # 用户点了「使用这份结果」→ 直接给缓存，不管它当时设在哪
-        if dlg._cached and hit and os.path.exists(hit):
-            return hit
 
         # 选定的输出位置里已有成品 → 不转了
         if os.path.exists(want) and os.path.getsize(want) > 0:

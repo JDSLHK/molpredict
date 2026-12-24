@@ -184,6 +184,96 @@ def test_fail_real(app):
 
 # ══ ② 流程串联：拿到的路径对不对 ══════════════════════════════════
 
+# ══ ③ 对话框状态机：改输出位置必须「能选」 ═════════════════════════
+
+def test_dialog_state(app):
+    """改了输出位置，按钮含义必须跟着变（2026-12-24 泰哥反馈的 bug）。
+
+    🚨 这个测试守的是什么
+    --------------------
+    第一版把「已经转换过了」做成了窗口的固定状态：一进来就改标题、
+    把按钮改成「使用这份结果」、占用那栏写「无需占用新空间」。用户随后
+    把输出位置改成别的目录，界面**毫无反应** —— 按钮还是「使用这份结果」，
+    点了就用旧缓存，新目录被完全忽略。用户的原话是「为啥这里不让选」。
+
+    根因：把「有缓存」当成文件的属性，其实它是「**这个输出目录里**有没有
+    成品」的属性。换目录就是要转。
+
+    所以这个测试专门盯住「换目录 → 必须变回可转换」这条，以及
+    「换回来 → 变回可直接用」这条反向路径。只测正向不够 ——
+    状态机漏掉任何一条边都会让用户看到对不上的按钮。
+    """
+    print("\n[5] 对话框状态：改输出位置")
+    import shutil
+    import spectra
+
+    css = A.MainWindow._dialog_style()
+    cached = spectra.cached_readable(RAW)
+    have_cache = bool(cached)
+
+    # 造一个干净的空目录当作「用户想去的新位置」
+    newdir = os.path.join(spectra.convert_root(), "state_test_newdir")
+    shutil.rmtree(newdir, ignore_errors=True)
+    os.makedirs(newdir, exist_ok=True)
+
+    d = A.RawConvertDialog(RAW)
+    d.setStyleSheet(css)
+    if have_cache:
+        d.mark_cached(cached)
+    pump(100)
+    ok("有缓存时默认给「使用这份结果」",
+       (not have_cache) or d.go.text() == "使用这份结果", d.go.text())
+
+    # 核心：改到空目录
+    d.out_edit.setText(newdir)
+    pump(100)
+    ok("改到空目录后按钮变成「开始转换」", d.go.text() == "开始转换", d.go.text())
+    ok("改到空目录后标题回到「要先转换」",
+       "先转换" in d.head.text(), d.head.text())
+    ok("这时给出「用上次的结果」捷径",
+       (not have_cache) or not d.use_btn.isHidden(),
+       "显示" if not d.use_btn.isHidden() else "隐藏")
+    ok("提示条是蓝色（旧结果在别处）",
+       (not have_cache) or d.cached_lbl.objectName() == "dlgInfo",
+       d.cached_lbl.objectName())
+
+    # 反向：改回原目录必须自己变回来
+    if have_cache:
+        d.out_edit.setText(os.path.dirname(cached))
+        pump(100)
+        ok("改回原目录后按钮变回「使用这份结果」",
+           d.go.text() == "使用这份结果", d.go.text())
+        ok("改回原目录后提示条变回绿色",
+           d.cached_lbl.objectName() == "dlgCached", d.cached_lbl.objectName())
+
+    # 点「开始转换」时必须明确告诉调用方「要转」，而不是偷偷走缓存
+    d.out_edit.setText(newdir)
+    pump(100)
+    d._on_go()
+    ok("在空目录点确定 = 要转（use_cached 为假）", d.use_cached is False,
+       f"use_cached={d.use_cached}")
+    ok("result_out_dir 就是用户填的目录",
+       os.path.normcase(d.result_out_dir) == os.path.normcase(newdir),
+       d.result_out_dir)
+    d.close()
+
+    # 「用上次的结果」按钮必须真的能用旧文件
+    if have_cache:
+        d2 = A.RawConvertDialog(RAW)
+        d2.setStyleSheet(css)
+        d2.mark_cached(cached)
+        d2.out_edit.setText(newdir)
+        pump(100)
+        d2._on_use_cached()
+        ok("点「用上次的结果」= use_cached 为真", d2.use_cached is True)
+        ok("它把输出位置填回旧结果所在目录",
+           os.path.normcase(d2.result_out_dir)
+           == os.path.normcase(os.path.dirname(cached)), d2.result_out_dir)
+        d2.close()
+
+    shutil.rmtree(newdir, ignore_errors=True)
+
+
 def test_flow_wiring(app):
     """把两个对话框换成自动确认的替身，验证最终传给索引的是 mzML。"""
     print("\n[4] 流程串联：确认框 → 转换 → 索引")
@@ -201,13 +291,11 @@ def test_flow_wiring(app):
         def __init__(self, src, parent=None):
             seen["asked_src"] = src
             self.ok_clicked = True
-            self._cached = False
+            self.use_cached = False       # 点了「开始转换」，不是「用上次的」
             self.result_msconvert = spectra.find_msconvert()
             self.result_out_dir = spectra.default_convert_dir(src)
             self.remember = False
-
-        def mark_cached(self, p):
-            seen["marked_cached"] = p
+            seen["out_dir"] = self.result_out_dir
 
         def exec(self):
             return QDialog.Accepted
@@ -265,17 +353,20 @@ def test_flow_wiring(app):
         ok("分析过程中没有重复转换", not calls,
            f"msconvert 被调用 {len(calls)} 次")
 
-        # 再选一次同一个文件：应该走缓存，不再转换
+        # 再选一次同一个文件：弹窗会认出「这个目录里已经有成品」，不再转换
         w2 = A.MainWindow()
         w2.show()
-        converted_before = seen.get("progress_src")
         seen.clear()
         w2._on_pick_file()
         pump(200)
         ok("第二次选同一文件不再转换", "progress_src" not in seen,
            "弹窗后直接用了缓存" if "progress_src" not in seen else "又转了一遍")
-        ok("第二次也认出了缓存", bool(seen.get("marked_cached")),
-           os.path.basename(seen.get("marked_cached") or ""))
+        # 替身不会自己判断状态，所以这里查它被问到的输出目录里有没有成品 ——
+        # 真实对话框正是靠这个判断决定按钮叫「开始转换」还是「使用这份结果」
+        _od = seen.get("out_dir") or ""
+        _tgt = os.path.join(_od, os.path.splitext(os.path.basename(RAW))[0] + ".mzML")
+        ok("第二次的输出目录里已有成品", os.path.exists(_tgt),
+           os.path.basename(_od))
 
         w.close()
         w2.close()
@@ -293,6 +384,7 @@ def main():
     test_cancel_real(app)
     test_fail_real(app)
     test_flow_wiring(app)
+    test_dialog_state(app)
 
     fails = [n for n, good, _ in results if not good]
     print("\n" + "=" * 60)
