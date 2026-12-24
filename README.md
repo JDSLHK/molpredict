@@ -8,7 +8,7 @@
 
 ![软件界面](docs/screenshots/result_high.png)
 
-**不想装 Python？** 前往 [Releases](../../releases/latest) 下载免安装版 `MolPredict.exe`（Windows）。
+**不想装 Python？** 前往 [Releases](../../releases/latest) 下载免安装包 `MolPredict-v1.0.0-win64.zip`（Windows，42.5 MB），解压双击即用。
 
 ---
 
