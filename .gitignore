@@ -53,3 +53,6 @@ docs/_e2e_out/
 # 本地路径配置
 q.json
 _old_dist/
+
+# 发布包（走 GitHub Releases，不进库）
+MolPredict-v*-win64.zip

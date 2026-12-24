@@ -58,6 +58,20 @@ RELIABILITY_LABEL = {"high": "高可信", "medium": "中等", "low": "低可信"
 RELIABILITY_COLOR = {"high": C_HIGH, "medium": C_MED, "low": C_LOW}
 RELIABILITY_BG    = {"high": C_HIGH_BG, "medium": C_MED_BG, "low": C_LOW_BG}
 
+# 污染诊断卡片的配色与标题（2026-12-24）
+# 四档的用色刻意和「可信度」区分开：
+#   污染    橙红（警示，但不是错误红 —— 这不是程序出错，是数据本身脏）
+#   可疑    琥珀（提醒看一眼，不必紧张）
+#   死体积  蓝灰（不是"脏"，是"位置不对"，性质不同，用不同颜色）
+#   正常    绿（可以放心往下看分子式）
+# 标题不用「污染 / 非污染」这种二元说法，因为判定本来就有不确定档。
+POLLUTE_STYLE = {
+    "pollution": ("#c2410c", "#fff7ed", "⚠ 这个峰可能是背景污染"),
+    "suspect":   ("#a16207", "#fffbeb", "? 这个峰有些可疑"),
+    "early":     ("#1d4ed8", "#eff6ff", "↓ 这个峰可能没在柱上保留"),
+    "pass":      ("#15803d", "#f0fdf4", "✓ 不像背景污染"),
+}
+
 FONT_UI   = "Microsoft YaHei UI"
 FONT_MONO = "Consolas"
 
@@ -66,6 +80,9 @@ FONT_MONO = "Consolas"
 class AnalyzeWorker(QThread):
     done = Signal(dict)
     failed = Signal(str)
+    # 分阶段报给状态栏。污染诊断要再扫一遍 MS1（提 EIC），
+    # 这一趟在成熟数据上也要 1~3 秒，不给提示用户会以为卡住了。
+    stage = Signal(str)
 
     def __init__(self, mz, path, polarity, adduct, ppm):
         super().__init__()
@@ -88,6 +105,30 @@ class AnalyzeWorker(QThread):
                     self.mz, self.polarity,
                     adduct=self.adduct, ppm=self.ppm,
                 )
+
+            # ── 污染诊断（2026-12-24）───────────────────────────────
+            # 🚨 为什么放在分子式推完之后、交给界面之前
+            # --------------------------------------------
+            # 诊断要独立地扫一遍 MS1 把 EIC 提出来，和推分子式
+            # 用的是同一份索引但不同的问题：推分子式问「最强那一针
+            # 的精确质量是多少」，诊断问「这个 m/z 在整条时间轴上
+            # 怎么分布」。两件事没有依赖，串行只是为了不抢内存。
+            #
+            # ⚠️ 失败必须吞掉，不能连累主结果。
+            # 污染诊断是「附加情报」，不是「必需工序」——
+            # 提取 EIC 在极少数文件上可能失败（比如一张 MS1 都没有），
+            # 那种情况下用户还是该看到分子式候选，只是少一张卡片。
+            if self.path:
+                try:
+                    import pollution
+                    self.stage.emit(f"正在检查 m/z {self.mz:.4f} 是不是背景污染…")
+                    res["_pollution"] = pollution.diagnose(
+                        self.path, self.mz, mode=self.polarity,
+                        progress=lambda frac, text: self.stage.emit(text),
+                    )
+                except Exception:
+                    res["_pollution"] = None
+
             self.done.emit(res)
         except Exception:
             self.failed.emit(traceback.format_exc())
@@ -384,11 +425,44 @@ class ScoreBoard(QWidget):
     def __init__(self):
         super().__init__()
         self.grade: dict = {}
+        # 🚨 屏蔽状态（2026-12-24）
+        # -------------------------
+        # 判成污染/死体积峰时，这个分数本身没有意义 —— 它是在
+        # 「假设这是样品成分」的前提下算出来的。继续把 36 分大喇喇地
+        # 摆在最上面，用户会以为这是"可信度 36%"，然后困惑于
+        # 下面为什么写着「可能是背景污染」。
+        #
+        # 所以给一个屏蔽态：不显示分数，只显示一句为什么不算。
+        # 不是把分数藏起来骗人，是**这个分数在这个语境下没有定义**。
+        self.blocked: str = ""
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(self.HEAD_H + self.ROW_H * 3 + 10)
 
     def set_grade(self, grade: dict | None):
         self.grade = grade or {}
+        self.update()
+
+    def set_blocked(self, reason: str = ""):
+        """屏蔽评分显示。
+
+        reason 为空表示恢复显示；非空则只画这段话，不画分数。
+        文字里要讲清「为什么这里没有分数」，不是简单地说"无数据"。
+
+        ⚠️ 屏蔽时把高度收起来（2026-12-24 看截图调）
+        -----------------------------------------
+        固定高度是给「大分数 + 三条分条」留的。屏蔽态只有几行字，
+        不收缩的话下面会空出一大片，看着像加载失败。
+        用 sizeHint 让布局自己算 —— 但 QWidget 的默认 sizeHint 不可靠，
+        所以显式 setFixedHeight。
+        """
+        self.blocked = reason or ""
+        if self.blocked:
+            # 按字数估行数：卡片宽约 300px，中文字号 9pt ≈ 每行 24 字
+            n_lines = sum(max(1, len(seg) // 22 + 1)
+                          for seg in self.blocked.split("\n"))
+            self.setFixedHeight(max(96, 16 + n_lines * 20))
+        else:
+            self.setFixedHeight(self.HEAD_H + self.ROW_H * 3 + 10)
         self.update()
 
     # 三行的定义：（键, 标签, 说明）
@@ -418,6 +492,15 @@ class ScoreBoard(QWidget):
         p.fillRect(self.rect(), QColor(CARD))
 
         g = self.grade
+        # 屏蔽态优先：污染/死体积峰不给分
+        if self.blocked:
+            p.setPen(QColor(MUTED))
+            p.setFont(QFont(FONT_UI, 9))
+            p.drawText(self.rect().adjusted(4, 0, -4, 0),
+                       Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
+                       self.blocked)
+            return
+
         if not g.get("available"):
             p.setPen(QColor(MUTED))
             p.setFont(QFont(FONT_UI, 9))
@@ -1566,6 +1649,34 @@ class MainWindow(QMainWindow):
         v.addWidget(self.concl_card)
         self._show_empty_state()
 
+        # —— 污染诊断（2026-12-24 加）——
+        # 放在评分板之后、依据之前：如果这个峰根本就是污染物，
+        # 后面的分子式候选全都没有意义，必须先看到这一条。
+        self.pollute_card = QFrame()
+        self.pollute_card.setObjectName("polluteCard")
+        pv = QVBoxLayout(self.pollute_card)
+        pv.setContentsMargins(14, 11, 14, 11)
+        pv.setSpacing(6)
+        self.pollute_title = QLabel("干扰诊断")
+        self.pollute_title.setObjectName("polluteTitle")
+        pv.addWidget(self.pollute_title)
+        self.pollute_body = QLabel("")
+        self.pollute_body.setObjectName("polluteBody")
+        self.pollute_body.setWordWrap(True)
+        self.pollute_body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        pv.addWidget(self.pollute_body)
+        # 「去干扰库查这个 m/z」的快捷按钮
+        pbtn_row = QHBoxLayout()
+        pbtn_row.setContentsMargins(0, 2, 0, 0)
+        self.pollute_btn = QPushButton("在干扰库里查这个 m/z")
+        self.pollute_btn.setObjectName("ghostBtn")
+        self.pollute_btn.clicked.connect(self._on_query_contaminant)
+        pbtn_row.addWidget(self.pollute_btn)
+        pbtn_row.addStretch(1)
+        pv.addLayout(pbtn_row)
+        self.pollute_card.hide()
+        v.addWidget(self.pollute_card)
+
         # —— 依据摘要 ——
         # 用 QGridLayout 真实控件，不用 QLabel 富文本（见 _render_evidence）
         self.evid_card = QFrame()
@@ -2042,8 +2153,30 @@ class MainWindow(QMainWindow):
         l5.addWidget(self.raw_out)
         self.tabs.addTab(t5, "完整报告")
 
+        # --- Tab 6 干扰查询（2026-12-24 加）---
+        # 单独一页而不是塞进「候选式」：查干扰和推分子式是两个动作。
+        # 前者可能一天查十几次、不需要选文件，后者要走完整流程。
+        # 混在一起会让本来干净的候选表被一堆非目标杂质搅乱。
+        try:
+            from contaminant_tab import ContaminantTab
+            self.contam_tab = ContaminantTab()
+            self.contam_tab.mz_picked.connect(self._on_mz_picked_from_lib)
+            self.tabs.addTab(self.contam_tab, "干扰查询")
+        except Exception:
+            # 库文件缺失或模块问题时，不要让整个界面起不来
+            self.contam_tab = None
+
         v.addWidget(self.tabs)
         return wrap
+
+    def _on_mz_picked_from_lib(self, mz: float):
+        """在干扰查询页双击某行 → 把 m/z 填进主输入框并切回候选式。"""
+        self.mz_edit.setText(f"{mz:.4f}")
+        self.mz_edit.setFocus()
+        self.mz_edit.selectAll()
+        self.tabs.setCurrentIndex(0)
+        self._set_status(f"已填入 m/z {mz:.4f}。按回车开始分析，"
+                         f"或者先确认这个峰在你的数据里长什么样。")
 
     def _apply_style(self):
         self.setStyleSheet(self._window_style())
@@ -2393,6 +2526,8 @@ class MainWindow(QMainWindow):
                                     pol, adduct, ppm)
         self.worker.done.connect(self._on_result)
         self.worker.failed.connect(self._on_failed)
+        # 污染诊断阶段的状态提示（2026-12-24）
+        self.worker.stage.connect(self._set_status)
         self.worker.start()
 
     def _on_failed(self, tb):
@@ -3083,6 +3218,8 @@ class MainWindow(QMainWindow):
 
         if res.get("error") and not res.get("candidates"):
             self._set_status(f"没结果：{res['error']}")
+            # 污染卡片要收起来：上一次分析的结论不能留在这次的空结果上
+            self.pollute_card.hide()
             # 同样要清掉空态的灰色内联样式
             self.top_formula.setStyleSheet("")
             self.top_formula.setText("—")
@@ -3130,6 +3267,31 @@ class MainWindow(QMainWindow):
             return
 
         self._render_conclusion(res)
+        # 🚨 污染诊断紧跟结论（2026-12-24）：如果这个峰根本是脏东西，
+        # 后面那些分子式/同位素/碎片全都白算，必须先让人看见。
+        self._render_pollution(res)
+        # 候选式页的提示文字要跟着判定改口径（2026-12-24 看截图发现）
+        # 判定是污染时，表格里那行「phthalic anhydride」会被读成答案，
+        # 得在表格上方先说清这是假设性结论。
+        _pv = (res.get("_pollution") or {}).get("verdict")
+        if _pv == "pollute":
+            self.cand_hint.setText(
+                "⚠ 干扰诊断认为这个峰可能是背景污染。下面这些分子式，"
+                "是在「假设它真的是样品成分」的前提下推出来的 —— "
+                "如果诊断没错，它们都不用看。")
+            self.cand_hint.setStyleSheet(
+                f"color:{POLLUTE_STYLE['pollution'][0]};")
+        elif _pv == "early":
+            self.cand_hint.setText(
+                "⚠ 这个峰的峰顶几乎在死体积里，可能没在柱上保留。"
+                "下面的分子式是「假设它真是样品成分」算出来的，"
+                "参考价值有限。")
+            self.cand_hint.setStyleSheet(
+                f"color:{POLLUTE_STYLE['early'][0]};")
+        else:
+            self.cand_hint.setText(
+                "选中任意一行，下面会列出这个分子式对应的全部可能化合物。")
+            self.cand_hint.setStyleSheet("")
         self._render_evidence(res)
         self._render_table(res)
         self._render_adducts(res)
@@ -3170,6 +3332,22 @@ class MainWindow(QMainWindow):
         # 状态栏也用分数口径（2026-12-24 修不一致）
         # 之前徽章按分数、状态栏按 reliability，同一个结果两处说法不同：
         # 徽章「中等」而状态栏「低可信」。统一从分数推。
+        #
+        # ⚠️ 污染/死体积峰时状态栏也不许报分数（2026-12-24）——
+        # 否则左上角徽章写着「先看污染诊断」，底下状态栏还在说
+        # 「完成：C8H4O3（低可信 36 分）」，等于又把它当答案了。
+        _pol2 = res.get("_pollution") or {}
+        if _pol2.get("verdict") in ("pollute", "early"):
+            try:
+                import pollution as _pl
+                _vt = _pl.verdict_label(_pol2.get("verdict"))
+            except Exception:
+                _vt = "可疑"
+            self._set_status(
+                f"这个 m/z 可能不是样品成分（{_vt}），先看左侧的诊断卡片。"
+            )
+            return
+
         g = solver.grade_result(res)
         total = g.get("total", 0) if g.get("available") else 0
         rel = ("high" if total >= 70 else "medium" if total >= 50 else "low") \
@@ -3239,6 +3417,56 @@ class MainWindow(QMainWindow):
         # 分数是「这次证据值不值得信」的绝对评价，跟候选排序（相对比较）
         # 是两回事。所以这里单独算，不复用 confidence。
         self.score_board.set_grade(solver.grade_result(res))
+
+        # 🚨 判成污染/死体积峰时，评分板要改口径（2026-12-24 看截图发现）
+        # ----------------------------------------------------------
+        # 截图里出现过这种自相矛盾的画面：
+        #     左上角：「36 分 · 低可信 · 证据不足，别直接采信」
+        #     紧下方：「⚠ 这个峰可能是背景污染」
+        # 两条都对，但放在一起用户无所适从 —— 36 分是在**认真地
+        # 给一个污染物打分**，那个分数本身就没有意义。
+        #
+        # 更糟的是，候选表里还列着「邻苯二甲酸酐」、化合物表里列着
+        # 「phthalic anhydride」—— 用户会以为这就是答案。
+        #
+        # 所以：判定是污染或死体积峰时，把「可信度」改成「这个峰不该
+        # 继续分析」，并且明说下面的分子式只是"如果它是真的"会是什么。
+        _pol = res.get("_pollution") or {}
+        _v = _pol.get("verdict")
+        if _v in ("pollute", "early"):
+            # ⚠️ 别在这里和 rel_note 里说同一个意思（2026-12-24 看截图发现）
+            # ------------------------------------------------------
+            # 第一版徽章下写「这个峰更像背景污染，下面候选…不用看」，
+            # 评分板里又写「评分是在假设…前提下算的，这个分数不成立」，
+            # 两段话位置相邻、意思重叠，白占一块高度。
+            #
+            # 分工：徽章只给**一句话定位**，评分板承担**完整解释**。
+            # rel_note 留空 —— 它的内容已经由评分板说完了。
+            if _v == "pollute":
+                self.rel_badge.setText("先看污染诊断")
+                self.score_board.set_blocked(
+                    "这次不打分。\n\n"
+                    "评分是在「假设这个峰是样品成分」的前提下算的。"
+                    "既然它更可能是背景污染，这个分数就不成立。\n\n"
+                    "右边那些分子式和化合物，也都是在同一个假设下推出来的 —— "
+                    "先看下面的干扰诊断卡片。")
+            else:
+                self.rel_badge.setText("先看位置")
+                self.score_board.set_blocked(
+                    "这次不打分。\n\n"
+                    "峰顶落在死体积区，更像随流动相一起冲出来的东西，"
+                    "不是柱上分离出来的成分。\n\n"
+                    "先看下面的位置诊断卡片。")
+            self.rel_note.setText("")
+            _pc = POLLUTE_STYLE["pollution" if _v == "pollute" else "early"]
+            self.rel_badge.setStyleSheet(
+                f"background:{_pc[1]}; color:{_pc[0]}; border-radius:9px;"
+                f" padding:3px 14px; font-weight:700; font-size:8.5pt;"
+            )
+        else:
+            self.score_board.set_blocked("")
+            self.rel_note.setText(res.get("reliability_note") or "")
+            fit_wrapped(self.rel_note)
 
     def _render_evidence(self, res):
         """左侧「依据」：按条目排版，不是一段话。
@@ -3390,6 +3618,114 @@ class MainWindow(QMainWindow):
         lab = QLabel("—")
         lab.setObjectName("evidBody")
         self.evid_grid.addWidget(lab, 0, 0, 1, 2)
+
+    # ── 污染诊断渲染（2026-12-24）──────────────────────────────────
+    def _render_pollution(self, res):
+        """分析完，先判断这个峰是不是背景污染。
+
+        🚨 为什么要在最前面做（2026-12-24）
+        ---------------------------------
+        如果一个 m/z 根本就是 PEG 或增塑剂的碎片，那么后面推出来的
+        分子式、RDBE、同位素吻合度全都没有意义 —— 我们在认真地给
+        一个垃圾做结构解析。用户最该先看到的是「这是脏东西」，
+        而不是一张看起来很专业的候选表。
+
+        但不是所有情况都能确定。判成「可疑」时也如实说可疑，
+        并把理由摊开来 —— 让用户自己判断，比替他下结论有用。
+        """
+        self.pollute_card.hide()
+        if not res:
+            return
+        info = res.get("_pollution")
+        if not info:
+            return
+
+        verdict = info.get("verdict")
+        label = {"pollute": "pollution", "suspect": "suspect",
+                 "early": "early"}.get(verdict, "pass")
+        color, bg, title = POLLUTE_STYLE[label]
+        self.pollute_card.setStyleSheet(
+            f"#polluteCard {{ background:{bg}; border:1px solid {color}44;"
+            f" border-radius:10px; }}"
+            f"#polluteTitle {{ color:{color}; font-weight:700; font-size:9.5pt; }}"
+            f"#polluteBody {{ color:{TEXT}; font-size:8.5pt; }}"
+        )
+        self.pollute_title.setText(title)
+
+        lines = []
+        # ① 结论一句话
+        hit = info.get("lib_hit")
+        if verdict == "pollute" and hit:
+            lines.append(
+                f"<b>这个 m/z 很可能是背景污染，而不是样品成分。</b> "
+                f"它和干扰库里的「{_esc(hit.get('name',''))}」对得上。")
+        elif verdict == "pollute":
+            lines.append("<b>这个 m/z 的形态像背景污染。</b>"
+                         "但库里没有能对上的已知污染物。")
+        elif verdict == "suspect":
+            lines.append("<b>这个 m/z 有些可疑，但还不能确定是污染。</b>")
+        elif verdict == "early":
+            # 这一类既不是"脏"，也不是"样品成分"，措辞要分清
+            lines.append(
+                "<b>这个峰可能根本没在色谱柱上保留。</b>"
+                "它在整条梯度最开头就冲到最高，之后一路很低 —— "
+                "更像随死体积一起流出的东西，不像样品里的成分。")
+        else:
+            lines.append("这个 m/z 看起来是正常的色谱峰，不像背景污染。")
+
+        # ② 依据：为什么这么判
+        # 🚨 要滤掉和结论重复的句子（2026-12-24 看渲染图发现）
+        # ------------------------------------------------
+        # 结论句已经写了「它和干扰库里的 DBP 对得上」，
+        # 第一条理由紧接着又说「形态像背景污染，且和干扰库里已知污染物对得上」——
+        # 同一件事说两遍。用户读完只记住了重复，没得到新信息。
+        #
+        # 两条规则：
+        #   ① 结论句里已经有「库」，理由里带「库」的就是重复的
+        #   ② 理由里出现了结论句的关键判断词（如「没在色谱柱上保留」），也是重复
+        reasons = list(info.get("reasons") or [])
+        if hit and verdict == "pollute":
+            reasons = [r for r in reasons if "库" not in r]
+        if verdict == "early":
+            reasons = [r for r in reasons if "没在色谱柱上保留" not in r]
+        if reasons:
+            lines.append("<br>".join(_esc(r) for r in reasons[:3]))
+
+        # ③ 库命中的详细归属
+        if hit:
+            alts = hit.get("alts") or []
+            if len(alts) > 1:
+                lines.append(
+                    "同一质量数下可能的归属："
+                    + "、".join(_esc(a.split("·")[0].strip())
+                                for a in alts[:4]))
+            origin = hit.get("origin")
+            if origin:
+                lines.append(f"常见来源：{_esc(origin)}")
+            srcs = hit.get("sources") or []
+            if srcs:
+                lines.append(f"<span style='color:{MUTED}'>"
+                             f"数据来源：{'、'.join(srcs)}</span>")
+
+        self.pollute_body.setText("<br>".join(lines))
+        # 同样要手动量高度：QLabel 对中文换行点估得偏少，不给就是文字被切
+        fit_wrapped(self.pollute_body)
+        self.pollute_card.show()
+
+    def _on_query_contaminant(self):
+        """点按钮跳到干扰查询页，用当前 m/z 查一遍。"""
+        if self.contam_tab is None:
+            return
+        mz = None
+        try:
+            mz = float(self.mz_edit.text().strip())
+        except ValueError:
+            pass
+        idx = self.tabs.indexOf(self.contam_tab)
+        if idx >= 0:
+            self.tabs.setCurrentIndex(idx)
+        self.contam_tab.focus_search(mz)
+
 
     @staticmethod
     def _rdbe_tooltip(cand) -> str:
@@ -3948,6 +4284,35 @@ def _selftest() -> int:
         cn._load_zh()
         return "中文名表加载"
     check("中文名表加载", _t_zh)
+
+    def _t_contam():
+        """干扰物库能否加载，且能真查到一个已知离子。
+
+        🚨 为什么必须在自检里查一次（2026-12-24）
+        --------------------------------------
+        这个文件**漏打进包里时不会报任何错**：走的是
+        `raw.get("contaminants") or []`，读不到就是空列表，
+        「干扰查询」页空白、污染诊断的库匹配全部失效 ——
+        但界面看起来完全正常，用户只会以为"库里没这个离子"。
+
+        所以这里不只检查文件存在，还要**实际查一条**：
+        149.0233（邻苯二甲酸酐）是最常见的干扰之一，查不到
+        就说明库没生效。
+        """
+        import contaminant as cm
+        info = cm.info()
+        n = info.get("count") or 0
+        if n < 500:
+            raise RuntimeError(
+                f"干扰物库只有 {n} 条（应 ≥500），"
+                f"data/contaminants.json.gz 可能没打进包里")
+        hits = cm.match_mz(149.0233, tol_ppm=20, mode="POS")
+        if not hits:
+            raise RuntimeError(
+                f"库有 {n} 条，但查不到 149.0233（邻苯二甲酸酐）—— "
+                f"索引或数据损坏")
+        return f"干扰物库 {n} 条，查到 {hits[0]['name'][:24]}"
+    check("干扰物库加载", _t_contam)
 
     # ---- ② 计算链路 ----
     print("\n[2/4] 计算链路")

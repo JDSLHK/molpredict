@@ -27,6 +27,10 @@ HERE = os.path.abspath(os.getcwd())
 # 运行时真正需要的文件（都是小文件）
 datas = [
     ("data/compounds.json.gz",   "data"),
+    # 🚨 干扰物库必须打进去（2026-12-24）
+    # 21 KB，但漏了它「干扰查询」页和污染诊断的库匹配就全空 ——
+    # 而且不会报错，只是查不到东西，用户以为库里没这个离子。
+    ("data/contaminants.json.gz", "data"),
     ("data/zh_labels.json",      "data"),
     ("data/zh_manual.json",      "data"),
     ("data/zh_fallback.json",    "data"),
