@@ -264,6 +264,56 @@ if os.path.exists(QC):
     got = [int(x["scan"]) for x in m2i[:100]]
     check("MS2 编号与 mzXML num 完全一致", got, nums)
 
+# ── .raw 转换缓存与错误提炼（2026-12-24）──
+# 🚨 教训：ensure_readable 原来没有任何缓存，一次分析会重转 2~3 遍，
+#    每遍 7.9 秒，还在临时目录里堆了 38 个 65 MB 的目录（2.4 GB）没人删。
+#    这里锁住「同一个源文件必须映射到同一个固定目录」这条不变式 ——
+#    它一旦被改坏，缓存就永远命中不了，而且是静默退化（只是变慢），
+#    不会报错，只能靠测试发现。
+print()
+print("── .raw 转换缓存 ──")
+
+import tempfile as _tf
+
+d1 = spectra.default_convert_dir(__file__)
+d2 = spectra.default_convert_dir(__file__)
+check("同一源文件的输出目录稳定", d1 == d2, True)
+
+# 不同源文件必须分开目录，否则同名 .raw（POS/NEG）会互相覆盖
+_other = __file__.replace("test_solve.py", "spectra.py")
+check("不同源文件目录不同",
+      spectra.default_convert_dir(__file__) != spectra.default_convert_dir(_other),
+      True)
+
+# 缓存根目录必须在临时目录下（不能污染用户文档目录）
+check("缓存根目录在 temp 下",
+      spectra.convert_root().startswith(_tf.gettempdir()), True)
+
+# 进度行解析：msconvert -v 的真实输出格式
+check("解析 writing spectra 进度",
+      round(spectra._parse_progress_line("writing spectra: 1000/9254")[0], 4),
+      round(0.9 * 1000 / 9254, 4))
+check("非进度行不算进度",
+      spectra._parse_progress_line("format: mzML"), None)
+
+# 错误提炼：banner 里的无关行要被剔掉，只留根因
+_msout = ("format: mzML\n  m/z: Compression-None\n"
+          "spectrum list filters://n  peakPicking vendor\n"
+          "[ReaderFail] don't know how to read X.raw\n"
+          "Error processing file X.raw")
+_dist = spectra.distill_error(_msout)
+check("只留真正说明原因的那行", "ReaderFail" in _dist, True)
+check("剔掉启动 banner", "peakPicking vendor" not in _dist, True)
+check("剔掉重复的汇总行", "Error processing" not in _dist, True)
+
+# 英文报错要翻成人话（认不出来的原样返回，不能瞎猜）
+check("认不出的错误原样返回",
+      spectra.explain_error("some weird message"), "some weird message")
+check("ReaderFail 给出可操作建议",
+      "ProteoWizard" in spectra.explain_error(
+          "[ReaderFail] don't know how to read X.raw"), True)
+
+
 print()
 print("=" * 78)
 print(f"结果：{PASS} 通过 / {FAIL} 失败")

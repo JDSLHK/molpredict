@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import traceback
 
-from PySide6.QtCore import Qt, QThread, Signal, QRect, QRectF
+from PySide6.QtCore import Qt, QThread, Signal, QRect, QRectF, QSettings, QTimer
 from PySide6.QtGui import (QColor, QFont, QPainter, QPen, QBrush, QFontDatabase,
                            QFontMetrics)
 from PySide6.QtWidgets import (
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QTabWidget, QTextEdit, QFileDialog, QFrame, QSplitter,
     QScrollArea, QSizePolicy, QAbstractItemView, QToolButton,
+    QDialog, QProgressBar, QCheckBox, QMessageBox,
 )
 
 import solve as solver
@@ -107,6 +109,60 @@ class IndexWarmer(QThread):
             self.ready.emit(len(idx))
         except Exception as e:
             self.failed.emit(str(e))
+
+
+class ConvertWorker(QThread):
+    """把 .raw 转成 mzML，边转边报进度。
+
+    为什么要单独一个线程而不是让 AnalyzeWorker 顺手转：
+    转换要 7 秒到几分钟，这段时间界面必须有进度条和取消按钮，
+    而且转完之后还要接着索引、分析 —— 分成两步用户才看得懂
+    现在到底卡在哪一步。
+
+    信号说明：
+      tick(fraction, text)  fraction < 0 表示进度算不出来（不确定态）
+      ok(readable_path)     转换完成，给出可读文件路径
+      fail(message)         失败/取消
+    """
+    tick = Signal(float, str)
+    ok = Signal(str)
+    fail = Signal(str)
+
+    def __init__(self, path, msconvert="", out_dir="", force=False):
+        super().__init__()
+        self.path = path
+        self.msconvert = msconvert
+        self.out_dir = out_dir
+        self.force = force
+        self._stop = False
+
+    def cancel(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            import spectra
+            # 用户手动指定的路径要记到模块级，后续 solve.py 深处的
+            # ensure_readable 才不会又退回自动查找、给出另一个 msconvert
+            if self.msconvert:
+                spectra.set_msconvert_override(self.msconvert)
+
+            def prog(frac, text):
+                # spectra 里用 None 表示不确定；Qt 的 Signal(float) 不能收 None
+                self.tick.emit(-1.0 if frac is None else float(frac), text)
+
+            out = spectra.ensure_readable(
+                self.path,
+                progress=prog,
+                msconvert=self.msconvert or None,
+                out_dir=self.out_dir or None,
+                force=self.force,
+                should_stop=lambda: self._stop,
+            )
+            self.ok.emit(out)
+        except Exception as e:
+            self.fail.emit(str(e) or e.__class__.__name__)
+
 
 
 # ── 小工具：让自动换行的 QLabel 拿到正确高度 ────────────────────
@@ -638,6 +694,500 @@ def fmt_pct(v, digits=1):
     return "—" if v is None else f"{v:.{digits}f}%"
 
 
+# ── .raw 转换：确认对话框 ─────────────────────────────────────────
+CONVERT_EXT = (".raw", ".wiff")
+
+
+def _fmt_size(n: int) -> str:
+    if n >= 1e9:
+        return f"{n / 1e9:.2f} GB"
+    if n >= 1e6:
+        return f"{n / 1e6:.0f} MB"
+    return f"{n / 1e3:.0f} KB"
+
+
+def _est_seconds(nbytes: int) -> float:
+    """按文件大小估转换耗时。
+
+    实测 69 MB 的 Blk_01_POS.raw 转 7.5 秒，约 0.11 秒/MB。
+    这里取 0.13 留点余量 —— 估短了让人以为卡住，估长了只是等得比预期快，
+    后者体验更好。
+    """
+    return max(3.0, nbytes / 1e6 * 0.13)
+
+
+def _short_path(p: str, maxlen: int = 62) -> str:
+    """把长路径压成「C:\\…\\末两节」的形式。
+
+    为什么不直接全显示：缓存目录长这样 ——
+        C:\\Users\\tyliu\\AppData\\Local\\Temp\\MolPredict_convert\\Blk_01_POS_1586ffd6b8cda1c4\\Blk_01_POS.mzML
+    90 多个字符，塞在 620px 宽的对话框里必然换行，而且断在一个毫无意义
+    的位置（实测断成了「结果在这里：\\nC:\\n\\Users\\...」，单独一行一个
+    「C:」）。压掉中间那串对用户没信息量的用户名/AppData/Temp，
+    留下盘符和最末两节，一眼就知道在哪。
+    """
+    if len(p) <= maxlen:
+        return p
+    drive, rest = os.path.splitdrive(p)
+    parts = [x for x in rest.split(os.sep) if x]
+    if len(parts) <= 2:
+        return p
+    tail = os.sep.join(parts[-2:])
+    return f"{drive}{os.sep}…{os.sep}{tail}"
+
+
+class RawConvertDialog(QDialog):
+    """选了 .raw / .wiff 时先弹这个，让用户确认 msconvert 和输出位置。
+
+    🚨 为什么要弹（泰哥 2026-12-24 提）
+    ---------------------------------
+    .raw 不是直接读的，要先调外部程序 msconvert 转成 mzML。这一步会：
+      ① 依赖一个可能没装、或装了好几个版本的第三方程序
+      ② 在磁盘上生成一个和原文件差不多大的文件（几十到几百 MB）
+
+    这两件事都该让用户知道并且能改，而不是背着人偷偷做。
+    出了问题（找不到 msconvert、C 盘满了）至少知道该去哪儿改哪儿。
+
+    用户勾了「记住」之后，下次直接跳过这个窗口 —— 每次选文件都弹
+    同一个框会很快变成噪音。
+    """
+
+    def __init__(self, src: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("转换 .raw 前确认")
+        self.setMinimumWidth(620)
+        self.setModal(True)
+
+        self.src = src
+        self.ok_clicked = False
+        self.result_msconvert = ""
+        self.result_out_dir = ""
+        self.remember = False
+        self._cached = False
+
+        try:
+            self.size = os.path.getsize(src)
+        except OSError:
+            self.size = 0
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(20, 18, 20, 16)
+        v.setSpacing(12)
+
+        self.head = QLabel("这个文件要先转换成 mzML 才能读")
+        self.head.setObjectName("dlgTitle")
+        v.addWidget(self.head)
+
+        self.sub = QLabel(
+            "ProteoWizard 的 msconvert 负责转换。转换结果会缓存起来，"
+            "同一个文件再选一次就不用重转了。"
+        )
+        self.sub.setObjectName("dlgHint")
+        self.sub.setWordWrap(True)
+        v.addWidget(self.sub)
+
+        # ── 源文件 ──
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(9)
+        grid.setColumnStretch(1, 1)
+        r = 0
+        grid.addWidget(self._lbl("源文件"), r, 0)
+        src_lbl = QLabel(os.path.basename(src))
+        src_lbl.setObjectName("dlgValue")
+        src_lbl.setToolTip(src)
+        self.est_lbl = QLabel(
+            f"{_fmt_size(self.size)}　·　预计 {_est_seconds(self.size):.0f} 秒"
+        )
+        self.est_lbl.setObjectName("dlgHint")
+        row0 = QWidget()
+        h0 = QHBoxLayout(row0)
+        h0.setContentsMargins(0, 0, 0, 0)
+        h0.setSpacing(10)
+        h0.addWidget(src_lbl)
+        h0.addWidget(self.est_lbl)
+        h0.addStretch(1)
+        grid.addWidget(row0, r, 1)
+        r += 1
+
+        # ── msconvert 路径 ──
+        grid.addWidget(self._lbl("msconvert"), r, 0)
+        self.msc_edit = QLineEdit()
+        self.msc_edit.setObjectName("dlgEdit")
+        self.msc_edit.setPlaceholderText("msconvert.exe 的完整路径")
+        self.msc_row = QWidget()
+        hm = QHBoxLayout(self.msc_row)
+        hm.setContentsMargins(0, 0, 0, 0)
+        hm.setSpacing(6)
+        hm.addWidget(self.msc_edit, 1)
+        b1 = QPushButton("浏览…")
+        b1.setObjectName("ghostBtn")
+        b1.setFixedWidth(70)
+        b1.clicked.connect(self._pick_msconvert)
+        hm.addWidget(b1)
+        grid.addWidget(self.msc_row, r, 1)
+        r += 1
+
+        # ── 输出目录 ──
+        grid.addWidget(self._lbl("输出位置"), r, 0)
+        self.out_edit = QLineEdit()
+        self.out_edit.setObjectName("dlgEdit")
+        self.out_row = QWidget()
+        ho = QHBoxLayout(self.out_row)
+        ho.setContentsMargins(0, 0, 0, 0)
+        ho.setSpacing(6)
+        ho.addWidget(self.out_edit, 1)
+        b2 = QPushButton("浏览…")
+        b2.setObjectName("ghostBtn")
+        b2.setFixedWidth(70)
+        b2.clicked.connect(self._pick_out)
+        ho.addWidget(b2)
+        grid.addWidget(self.out_row, r, 1)
+        r += 1
+
+        # ── 磁盘占用 ──
+        grid.addWidget(self._lbl("将占用"), r, 0)
+        self.disk_lbl = QLabel()
+        self.disk_lbl.setObjectName("dlgHint")
+        self.disk_lbl.setWordWrap(True)
+        grid.addWidget(self.disk_lbl, r, 1)
+        v.addLayout(grid)
+
+        # ── 已转换过的提示条 ──
+        # 有缓存时把整个窗口的语义从「要转了，确认一下」改成「转过了，确认用这份」。
+        # 不加这条，用户看到「开始转换」会以为又要等 7 秒，干脆去别处转好了再来。
+        self.cached_lbl = QLabel()
+        self.cached_lbl.setObjectName("dlgCached")
+        self.cached_lbl.setWordWrap(True)
+        self.cached_lbl.hide()
+        v.addWidget(self.cached_lbl)
+
+        # ── 缺失 msconvert 时的引导 ──
+        self.warn = QLabel()
+        self.warn.setObjectName("dlgWarn")
+        self.warn.setWordWrap(True)
+        self.warn.hide()
+        v.addWidget(self.warn)
+
+        self.remember_cb = QCheckBox("记住这些设置，以后不再询问")
+        self.remember_cb.setObjectName("dlgCheck")
+        v.addWidget(self.remember_cb)
+
+        v.addSpacing(2)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.setObjectName("ghostBtn")
+        cancel.setFixedWidth(90)
+        cancel.clicked.connect(self.reject)
+        btns.addWidget(cancel)
+        self.go = QPushButton("开始转换")
+        self.go.setObjectName("goBtn")
+        self.go.setDefault(True)
+        self.go.clicked.connect(self._on_go)
+        btns.addWidget(self.go)
+        v.addLayout(btns)
+
+        self._prefill()
+        self._refresh_disk_hint()
+
+    # ---- 内部 ----
+    @staticmethod
+    def _lbl(t):
+        lb = QLabel(t)
+        lb.setObjectName("dlgKey")
+        lb.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        return lb
+
+    def _prefill(self):
+        import spectra
+        cfg = QSettings("MolPredict", "MolPredict")
+        msc = cfg.value("convert/msconvert", "", type=str) or spectra.find_msconvert()
+        # ⚠️ 默认输出目录必须**按文件分**（2026-12-24）
+        # 一开始想用 spectra.convert_root() 当默认值，但那是个共用根目录：
+        # 两份同名 .raw（POS/NEG 各一份是常态）转出来的 .mzML 会撞名，
+        # 后一份覆盖前一份，缓存判定还会张冠李戴。
+        # 用户在弹窗里也可以改成任意目录 —— 那就由他自己负责不撞名。
+        out = cfg.value("convert/outdir", "", type=str) or spectra.default_convert_dir(self.src)
+        self.msc_edit.setText(msc)
+        self.out_edit.setText(out)
+        # ⚠️ 长路径默认只显示结尾（光标在末尾），用户看不到盘符（2026-12-24 截图发现）
+        #    输出目录是这种长路径时，QLineEdit 只露出「...\Local\Temp\MolPredict_...」，
+        #    连 C 盘还是 E 盘都看不出来 —— 而这正是用户要确认的关键信息。
+        #    把光标移到开头，就永远先露盘符。
+        self.out_edit.setCursorPosition(0)
+        self.msc_edit.setCursorPosition(0)
+        if not msc or not os.path.exists(msc):
+            self._show_missing()
+
+    def mark_cached(self, cached_path: str):
+        """已经有现成的转换结果 → 改掉整个窗口的措辞。
+
+        2026-12-24 加。用户在 .raw 上点「选择文件」时，如果上次已经转过，
+        再把「开始转换 / 预计 9 秒」摆在他面前是误导 ——
+        他会以为要重等一遍，或者以为缓存没用上。
+        """
+        self.cached_lbl.setText(
+            f"上次转换的结果还在：{_short_path(cached_path)}"
+            f"（{_fmt_size(os.path.getsize(cached_path))}）\n"
+            f"直接读取即可，不用再等一遍。"
+        )
+        self.cached_lbl.setToolTip(cached_path)
+        self.cached_lbl.show()
+        self.est_lbl.setText(_fmt_size(self.size) + "　·　已转换过")
+        self.head.setText("这个文件已经转换好了")
+        self.sub.setText("上次转换的结果还在，直接读取就行，不用再等一遍。")
+        self.disk_lbl.setText("无需占用新空间")
+        self.disk_lbl.setStyleSheet("")
+        self.go.setText("使用这份结果")
+        self.remember_cb.setText("以后遇到已转换的文件就不再询问")
+        self._cached = True
+
+    def _show_missing(self):
+        """找不到 msconvert 时的提示。
+
+        不给「确定」按钮直接失败 —— 用户可能装在别的盘，或者用的是
+        ProteoWizard 的便携版。让他手动指一下比让他自己去猜装哪了有用。
+        """
+        self.warn.setText(
+            "没找到 msconvert.exe。要读 .raw 必须先装 ProteoWizard"
+            "（proteowizard.sourceforge.io，免费），装完通常会自动找到；"
+            "如果装在别的位置，点上面的「浏览…」指定 msconvert.exe。"
+            "也可以先选 .mzXML / .mzML 文件 —— 这两种不用转换。"
+        )
+        self.warn.show()
+        self.go.setText("检查后继续")
+
+    def _pick_msconvert(self):
+        cur = self.msc_edit.text().strip()
+        start = os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else ""
+        p, _ = QFileDialog.getOpenFileName(
+            self, "选择 msconvert.exe", start, "msconvert (msconvert.exe);;所有文件 (*)"
+        )
+        if p:
+            self.msc_edit.setText(p)
+            self.msc_edit.setCursorPosition(0)
+            if os.path.exists(p):
+                self.warn.hide()
+                self.go.setText("开始转换")
+
+    def _pick_out(self):
+        cur = self.out_edit.text().strip()
+        d = QFileDialog.getExistingDirectory(
+            self, "选择转换结果的存放位置", cur if os.path.isdir(cur) else ""
+        )
+        if d:
+            self.out_edit.setText(d)
+            self.out_edit.setCursorPosition(0)
+            self._refresh_disk_hint()
+
+    def _refresh_disk_hint(self):
+        # 输出大小和源文件差不多（mzML 是文本+xml 头，比二进制 raw 略小或略大）
+        est = self.size
+        d = self.out_edit.text().strip()
+        free = ""
+        try:
+            import shutil as _sh
+            if d and os.path.isdir(d):
+                u = _sh.disk_usage(d)
+                free = f"，该盘剩余 {_fmt_size(u.free)}"
+                if u.free < est * 1.2:
+                    self.disk_lbl.setStyleSheet(f"color:{C_LOW};")
+                else:
+                    self.disk_lbl.setStyleSheet("")
+        except Exception:
+            self.disk_lbl.setStyleSheet("")
+        self.disk_lbl.setText(f"约 {_fmt_size(est)}（和源文件差不多大）{free}")
+
+    def _on_go(self):
+        msc = self.msc_edit.text().strip()
+        out = self.out_edit.text().strip()
+        if not msc or not os.path.exists(msc):
+            self._show_missing()
+            return
+        if not out:
+            out = os.path.dirname(msc)
+            self.out_edit.setText(out)
+        try:
+            os.makedirs(out, exist_ok=True)
+        except OSError as e:
+            self.warn.setText(f"输出位置无法创建：{e}")
+            self.warn.show()
+            return
+
+        self.result_msconvert = msc
+        self.result_out_dir = out
+        self.remember = self.remember_cb.isChecked()
+        self.ok_clicked = True
+
+        cfg = QSettings("MolPredict", "MolPredict")
+        cfg.setValue("convert/msconvert", msc)
+        cfg.setValue("convert/outdir", out)
+        cfg.setValue("convert/skip_confirm", self.remember)
+        cfg.sync()
+
+        self.accept()
+
+
+class ConvertProgressDialog(QDialog):
+    """转换进度窗口。
+
+    为什么自己写一个而不用 QProgressDialog：
+      QProgressDialog 的取消按钮是「关闭即取消」，没有失败后的错误展示位，
+      而且不确定态（进度算不出来）时它会把进度条藏起来，界面反而像死了。
+      这个窗口要同时承担「转换中」「成功」「失败」三种状态。
+
+    ⚠️ 进度条范围用 0~1000 而不是 0~100：msconvert 一次刷 900 张谱，
+       按整数百分比走会有一半的 tick 落在同一个像素上，看着像卡顿。
+    """
+
+    def __init__(self, src: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("正在转换格式")
+        self.setMinimumWidth(520)
+        self.setModal(True)
+        # 转换中不允许用 Esc/关闭按钮溜走 —— 那样进程还在后台转，
+        # 用户以为取消了，磁盘却在涨。必须走「取消」按钮才会真的杀进程。
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowCloseButtonHint)
+
+        self.done_ok = False
+        self.failed_msg = ""
+        self._failed = False
+        self._t0 = None
+        self._elapsed = 0
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(20, 18, 20, 16)
+        v.setSpacing(10)
+
+        self.title = QLabel("正在把 .raw 转成 mzML")
+        self.title.setObjectName("dlgTitle")
+        v.addWidget(self.title)
+
+        self.sub = QLabel(os.path.basename(src))
+        self.sub.setObjectName("dlgHint")
+        v.addWidget(self.sub)
+
+        self.bar = QProgressBar()
+        self.bar.setObjectName("dlgBar")
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(10)
+        v.addWidget(self.bar)
+
+        row = QHBoxLayout()
+        self.stage = QLabel("准备中…")
+        self.stage.setObjectName("dlgHint")
+        row.addWidget(self.stage, 1)
+        self.clock = QLabel("")
+        self.clock.setObjectName("dlgHint")
+        row.addWidget(self.clock)
+        v.addLayout(row)
+
+        self.detail = QLabel("")
+        self.detail.setObjectName("dlgErr")
+        self.detail.setWordWrap(True)
+        self.detail.hide()
+        v.addWidget(self.detail)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self.btn = QPushButton("取消")
+        self.btn.setObjectName("ghostBtn")
+        self.btn.setFixedWidth(90)
+        self.btn.clicked.connect(self._on_cancel)
+        btns.addWidget(self.btn)
+        v.addLayout(btns)
+
+        self.worker: ConvertWorker | None = None
+        self.timer = QTimer(self)
+        self.timer.setInterval(200)
+        self.timer.timeout.connect(self._tick_clock)
+
+    def start(self, worker: ConvertWorker):
+        self.worker = worker
+        worker.tick.connect(self.on_tick)
+        worker.ok.connect(self.on_ok)
+        worker.fail.connect(self.on_fail)
+        self._t0 = time.monotonic()
+        self.timer.start()
+        worker.start()
+        self.exec()
+
+    def _tick_clock(self):
+        if self._t0 is None:
+            return
+        self._elapsed = time.monotonic() - self._t0
+        self.clock.setText(f"已用 {self._elapsed:.0f} 秒")
+
+    def on_tick(self, frac: float, text: str):
+        if frac < 0:
+            # 不确定态：改成忙碌条，别让 0% 停在那里像卡住
+            self.bar.setRange(0, 0)
+        else:
+            if self.bar.maximum() == 0:
+                self.bar.setRange(0, 1000)
+            self.bar.setValue(int(frac * 1000))
+        if text:
+            self.stage.setText(text)
+
+    def on_ok(self, out_path: str):
+        self.done_ok = True
+        self.timer.stop()
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(1000)
+        self.stage.setText("转换完成")
+        # 留 400ms 让用户看到 100%，再关 —— 直接关会让人不确定到底成没成
+        QTimer.singleShot(400, self.accept)
+
+    def on_fail(self, msg: str):
+        self.failed_msg = msg
+        self.timer.stop()
+        if "已取消" in msg:
+            self.reject()
+            return
+        # 失败态把进度条整个藏掉（2026-12-24 截图发现）
+        # 留一条 0% 的空进度条在「转换失败」标题下面很怪 ——
+        # 用户会以为还有希望，或者以为程序卡在起点。
+        self.bar.hide()
+        self.stage.setText("")
+        self.clock.setText("")
+        self.title.setText("转换失败")
+        self.detail.setText(msg)
+        self.detail.show()
+        self.btn.setText("关闭")
+        # ⚠️ 不能用 self.btn.disconnect()（2026-12-24）
+        # 无参 disconnect() 在 PySide6 里会抛 TypeError（需要至少一个参数）。
+        # 这里本来是想把「取消」的槽换成「关闭」，其实不必断 ——
+        # 用一个标志位决定 _on_cancel 的行为就够了，少一处易错的动态连接。
+        self._failed = True
+        self.setWindowFlags(self.windowFlags() | Qt.WindowCloseButtonHint)
+        self.show()
+        self.resize(self.width(), self.sizeHint().height())
+
+    def _on_cancel(self):
+        if self._failed:
+            self.reject()
+            return
+        if self.worker is not None and self.worker.isRunning():
+            self.btn.setEnabled(False)
+            self.btn.setText("正在停止…")
+            self.stage.setText("正在中止转换…")
+            self.bar.setRange(0, 0)
+            self.worker.cancel()      # 只置标志，线程会在读下一字节时杀进程
+            return
+        self.reject()
+
+    def closeEvent(self, e):
+        # 转完了才允许关；转的过程中只能走取消按钮
+        if self.done_ok or self.failed_msg or self.worker is None \
+                or not self.worker.isRunning():
+            super().closeEvent(e)
+        else:
+            e.ignore()
+
+
 # ── 主窗口 ────────────────────────────────────────────────────────
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -646,6 +1196,10 @@ class MainWindow(QMainWindow):
         self.resize(1180, 800)
 
         self.file_path: str = ""
+        # 实际交给 solve/spectra 读的路径（2026-12-24）
+        # .raw 转换后是 mzML，两者不同。分析时必须用这个，不能用 file_path ——
+        # 否则 solve.py 深处的 ensure_readable 会按默认目录重新找产物。
+        self.readable_path: str = ""
         self.result: dict | None = None
         self.worker: AnalyzeWorker | None = None
         self.warmer: IndexWarmer | None = None
@@ -1336,7 +1890,26 @@ class MainWindow(QMainWindow):
         return wrap
 
     def _apply_style(self):
-        self.setStyleSheet(f"""
+        self.setStyleSheet(self._window_style())
+
+    @staticmethod
+    def _dialog_style() -> str:
+        """对话框要单独应用的样式（2026-12-24）。
+
+        对话框是独立顶层窗口，不继承主窗口的 setStyleSheet ——
+        主窗口的样式只作用于 MainWindow 及其子控件。不单独设的话，
+        弹出的确认框会退回 Windows 默认的灰底系统样式，和主界面
+        完全两套观感。
+
+        直接复用整张表：主窗口专属的选择器（#topbar、#mzEdit 之类）
+        在对话框里匹配不到任何控件，等于没写，不会打架。抽成方法
+        而不是复制一份，是为了避免「改了主窗口、忘了对话框」。
+        """
+        return MainWindow._window_style()
+
+    @staticmethod
+    def _window_style(dialog_only: bool = False) -> str:
+        return f"""
             QMainWindow, QWidget {{ background: {BG}; color: {TEXT};
                                     font-family: "{FONT_UI}"; font-size: 9pt; }}
             /* ⚠️ 上面那条 QWidget 会把背景刷到每一个 QLabel 上，
@@ -1445,7 +2018,38 @@ class MainWindow(QMainWindow):
                                  font-size: 9pt; padding: 10px; }}
 
             QSplitter::handle {{ background: transparent; width: 2px; }}
-        """)
+
+            /* ── .raw 转换对话框（2026-12-24）──
+               对话框是独立顶层窗口，不继承主窗口的 QWidget 全局规则，
+               所以这里必须把标题/提示/输入框的样式写全，否则会退回
+               Qt 默认的灰底系统样式，和主界面完全不搭。 */
+            QDialog {{ background: {BG}; }}
+            #dlgTitle {{ font-size: 11pt; font-weight: 700; color: {TEXT}; }}
+            #dlgHint {{ color: {MUTED}; font-size: 8.5pt; }}
+            #dlgKey {{ color: {MUTED}; font-size: 8.5pt; }}
+            #dlgValue {{ color: {TEXT}; font-size: 9pt; font-weight: 600; }}
+            #dlgErr {{ color: {C_LOW}; font-size: 8.5pt; }}
+            #dlgWarn {{ background: #fffbeb; border: 1px solid #fcd34d;
+                        border-radius: 8px; color: #78350f;
+                        font-size: 8.5pt; padding: 9px 11px; }}
+            #dlgCached {{ background: #f0fdf4; border: 1px solid #86efac;
+                          border-radius: 8px; color: #166534;
+                          font-size: 8.5pt; padding: 9px 11px; }}
+            #dlgCheck {{ color: {MUTED}; font-size: 8.5pt; }}
+            QLineEdit#dlgEdit {{
+                font-family: "{FONT_MONO}"; font-size: 8.5pt;
+                padding: 5px 8px; border: 1px solid {BORDER}; border-radius: 6px;
+                background: #fff; color: {TEXT};
+            }}
+            QLineEdit#dlgEdit:focus {{ border: 1.5px solid {PRIMARY}; }}
+            QProgressBar#dlgBar {{
+                background: #e2e8f0; border: none; border-radius: 5px;
+            }}
+            QProgressBar#dlgBar::chunk {{
+                background: {PRIMARY}; border-radius: 5px;
+            }}
+            QCheckBox::indicator {{ width: 14px; height: 14px; }}
+        """
 
     # ---------------- 事件 ----------------
     def _on_polarity_changed(self):
@@ -1465,15 +2069,98 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
+        if self._need_convert(path):
+            readable = self._convert_with_dialog(path)
+            if not readable:
+                return       # 用户取消 / 转换失败，保持原状态不动
+            self._set_file(path, readable)
+            self._warm_index(readable)
+        else:
+            self._set_file(path, path)
+            self._warm_index(path)
+
+    @staticmethod
+    def _need_convert(path: str) -> bool:
+        return os.path.splitext(path)[1].lower() in CONVERT_EXT
+
+    def _convert_with_dialog(self, path: str) -> str:
+        """走「确认 → 转换」两步，返回可读文件路径；取消/失败返回空串。
+
+        2026-12-24 泰哥要求：选 .raw 时先弹窗确认 msconvert 和输出位置，
+        点确定后有进度条。所以这里不能像原来那样直接把路径塞给
+        IndexWarmer —— 转换必须发生在用户知情并且点了确定之后。
+
+        ⚠️ 返回的是**转换后的 mzML 路径**，不是原始 .raw（2026-12-24）
+        ------------------------------------------------------------------
+        原来不管转没转，索引线程拿到的都是 .raw 路径。这在用户自定义了
+        输出目录时是个真 bug：ensure_readable 会按「默认目录」重新找产物，
+        找不到就再转一遍 —— 用户在弹窗里选的目录等于没用，还白等一轮。
+        所以这里把产物路径显式传下去，索引线程直接读它。
+        """
+        import spectra
+
+        cfg = QSettings("MolPredict", "MolPredict")
+        skip = cfg.value("convert/skip_confirm", False, type=bool)
+        hit = spectra.cached_readable(path)
+
+        msc = cfg.value("convert/msconvert", "", type=str) or spectra.find_msconvert()
+        out_dir = cfg.value("convert/outdir", "", type=str) or spectra.default_convert_dir(path)
+
+        # ① 已经转过 + 用户勾了「不再询问」→ 别打扰，直接用
+        if hit and skip and msc and os.path.exists(msc):
+            self._set_status("用上次转换好的结果，不用重转。")
+            return hit
+
+        # ② 弹窗确认（有缓存时窗口措辞会整体变掉）
+        dlg = RawConvertDialog(path, self)
+        if hit:
+            dlg.mark_cached(hit)
+        if dlg.exec() != QDialog.Accepted or not dlg.ok_clicked:
+            return ""
+
+        msc, out_dir = dlg.result_msconvert, dlg.result_out_dir
+        spectra.set_msconvert_override(msc)
+
+        want = os.path.join(
+            out_dir, os.path.splitext(os.path.basename(path))[0] + spectra.MS_OUT_EXT
+        )
+
+        # 用户点了「使用这份结果」→ 直接给缓存，不管它当时设在哪
+        if dlg._cached and hit and os.path.exists(hit):
+            return hit
+
+        # 选定的输出位置里已有成品 → 不转了
+        if os.path.exists(want) and os.path.getsize(want) > 0:
+            self._set_status("转换结果已存在，直接使用。")
+            return want
+
+        # ③ 真转，带进度条
+        worker = ConvertWorker(path, msconvert=msc, out_dir=out_dir)
+        pd = ConvertProgressDialog(path, self)
+        pd.start(worker)
+        if not pd.done_ok:
+            if pd.failed_msg:
+                self._set_status(f"转换失败：{pd.failed_msg.splitlines()[0][:120]}")
+                QMessageBox.warning(self, "转换失败", pd.failed_msg)
+            else:
+                self._set_status("已取消转换，文件未更换。")
+            return ""
+        return want
+
+    def _set_file(self, path: str, readable: str = ""):
         self.file_path = path
+        self.readable_path = readable or path
         name = os.path.basename(path)
         self.file_label.setText(name if len(name) <= 32 else name[:29] + "…")
-        self.file_label.setToolTip(path)
+        self.file_label.setToolTip(
+            path if self.readable_path == path
+            else f"{path}\n（读取的是转换后的 {os.path.basename(self.readable_path)}）"
+        )
         self.clear_btn.show()
-        self._warm_index(path)
 
     def _on_clear_file(self):
         self.file_path = ""
+        self.readable_path = ""
         self.file_label.setText("未选文件（只按质量推断）")
         self.file_label.setToolTip("")
         self.clear_btn.hide()
@@ -1522,7 +2209,8 @@ class MainWindow(QMainWindow):
             + ("首次分析需要建立碎片索引，可能十几秒。" if self.file_path else "")
         )
 
-        self.worker = AnalyzeWorker(mz, self.file_path, pol, adduct, ppm)
+        self.worker = AnalyzeWorker(mz, self.readable_path or self.file_path,
+                                    pol, adduct, ppm)
         self.worker.done.connect(self._on_result)
         self.worker.failed.connect(self._on_failed)
         self.worker.start()
@@ -3163,6 +3851,75 @@ def _selftest() -> int:
 
     check("msconvert（.raw 转换）", _t_msconv)
 
+    def _t_convert_cache():
+        """检查转换缓存与进度解析（2026-12-24 加）。
+
+        为什么要查这两条：
+          ① 缓存逻辑一错，就会退化成「每次分析都重转一遍」—— 用户不会报错，
+             只会觉得这软件慢，然后不用了。这种退化没法靠崩溃发现。
+          ② 进度解析依赖 msconvert 的输出格式（`writing spectra: 1/9254`）。
+             换个版本输出措辞变了，进度条会永远停在 0%，看着像死掉。
+
+        ⚠️ 样本文件必须用「打包后也一定存在」的东西（2026-12-24 打包实测）
+        ------------------------------------------------------------------
+        第一版拿源文件 app.py / spectra.py 当样本，源码跑没问题，
+        打包后 `_internal/app.py` 根本不存在 —— 自检直接报
+        FileNotFoundError，两项失败。自检本身成了坏的那一环。
+
+        改用 sys.executable（就是 MolPredict.exe 自己）：任何情况下都在，
+        而且大小、mtime 都稳定，正好用来验「目录名是否可复现」。
+        """
+        import spectra
+
+        sample_a = sys.executable or __file__
+        sample_b = os.path.join(os.path.dirname(sample_a), "_mp_probe_b")
+        # 第二个样本只用来验「不同文件 → 不同目录」，不需要真实存在，
+        # 但 _convert_dir_for 会 stat 它，所以造一个临时文件
+        tmp_created = False
+        if not os.path.exists(sample_b):
+            try:
+                with open(sample_b, "wb") as f:
+                    f.write(b"x")
+                tmp_created = True
+            except OSError:
+                sample_b = sample_a + ".probe"
+                with open(sample_b, "wb") as f:
+                    f.write(b"x")
+                tmp_created = True
+
+        try:
+            # ① 同一文件两次调用必须给出同一个目录（否则缓存永远不命中）
+            d1 = spectra.default_convert_dir(sample_a)
+            d2 = spectra.default_convert_dir(sample_a)
+            if d1 != d2:
+                raise RuntimeError(
+                    f"同一个源文件的默认输出目录不稳定：\n  {d1}\n  {d2}\n"
+                    f"不稳定就意味着缓存永远命中不了，每次都重转。"
+                )
+            # ② 不同源文件必须落在不同目录（否则同名 raw 会互相覆盖）
+            d3 = spectra.default_convert_dir(sample_b)
+            if d1 == d3:
+                raise RuntimeError("不同源文件算出了同一个输出目录，同名文件会互相覆盖")
+        finally:
+            if tmp_created:
+                try:
+                    os.remove(sample_b)
+                except OSError:
+                    pass
+
+        # ③ 进度行解析
+        got = spectra._parse_progress_line("writing spectra: 4630/9254")
+        if not got or abs(got[0] - 0.9 * 4630 / 9254) > 1e-6:
+            raise RuntimeError(f"进度行解析不对：{got}")
+        if spectra._parse_progress_line("format: mzML") is not None:
+            raise RuntimeError("非进度行被误判成进度了")
+
+        info = spectra.convert_cache_info()
+        return (f"缓存目录稳定；进度解析正常；当前缓存 "
+                f"{info['count']} 项 {info['size_mb']} MB")
+
+    check("转换缓存与进度", _t_convert_cache)
+
     # ---- ④ 界面 ----
     print("\n[4/4] 界面")
 
@@ -3177,6 +3934,39 @@ def _selftest() -> int:
         return f"渲染 {pix.width()}×{pix.height()}"
     check("主窗口渲染", _t_window)
 
+    def _t_convert_dialogs():
+        """确认框和进度框必须能构造 + 绘制（2026-12-24）。
+
+        这两个窗口是纯新增的，自检不摸它们的话，打包后才发现「选 .raw
+        一按就崩」就太晚了 —— 比如 Qt 的 QCheckBox/QProgressBar 插件
+        没被打进去，只有真的建一个窗口才暴露。
+
+        ⚠️ 源文件用 sys.executable 而不是 app.py（2026-12-24 打包实测）
+        源码版的 app.py 在打包后不存在，第一版自检因此直接失败。
+        """
+        raw = sys.executable or __file__
+        d = RawConvertDialog(raw)
+        d.resize(620, 320)
+        if d.grab().isNull():
+            raise RuntimeError("确认对话框渲染为空")
+
+        p = ConvertProgressDialog(raw)
+        p.resize(520, 180)
+        p.on_tick(0.42, "正在转换质谱图 1,000 / 9,254")
+        if p.grab().isNull():
+            raise RuntimeError("进度对话框渲染为空")
+
+        # 进度条真的动了没有 —— 光渲染不空不代表值传进去了
+        if p.bar.value() <= 0:
+            raise RuntimeError(
+                f"进度回调没生效：给了 42%，进度条还是 {p.bar.value()}/1000"
+            )
+        d.close()
+        p.close()
+        return "确认框 / 进度框均可渲染，进度值生效"
+
+    check("转换对话框", _t_convert_dialogs)
+
     # ---- 汇总 ----
     print("\n" + "=" * 56)
     if fails:
@@ -3184,6 +3974,50 @@ def _selftest() -> int:
         print("如果是数据文件缺失，检查 MolPredict.exe 同级的 data/ 目录。")
         return 1
     print("自检全部通过，这份安装是完整的。")
+    return 0
+
+
+def _cli_convert(path: str) -> int:
+    """命令行转换。返回 0 成功，1 失败。"""
+    import spectra
+
+    if not os.path.exists(path):
+        print(f"文件不存在：{path}")
+        return 1
+
+    ext = os.path.splitext(path)[1].lower()
+    print(f"源文件：{path}")
+    print(f"大小：{_fmt_size(os.path.getsize(path))}")
+
+    if ext not in CONVERT_EXT:
+        cached = spectra.cached_readable(path)
+        if cached:
+            print(f"这个格式不需要转换：{cached}")
+            return 0
+        print(f"不支持的格式：{ext}")
+        return 1
+
+    t0 = time.monotonic()
+    last = [""]
+
+    def prog(frac, text):
+        if frac is None:
+            print(f"  {text}")
+        elif text != last[0]:
+            last[0] = text
+            print(f"  {frac * 100:5.1f}%  {text}")
+
+    try:
+        out = spectra.ensure_readable(path, progress=prog)
+    except spectra.SpectrumUnavailableError as e:
+        print(f"\n转换失败：{e}")
+        return 1
+
+    dt = time.monotonic() - t0
+    print(f"\n转换完成：{out}")
+    print(f"耗时 {dt:.1f} 秒，产物 {_fmt_size(os.path.getsize(out))}")
+    if dt < 1.0:
+        print("（命中了上次的转换缓存，没有重复转换）")
     return 0
 
 
@@ -3195,6 +4029,22 @@ def main():
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication(sys.argv)
         sys.exit(_selftest())
+
+    if "--convert" in sys.argv:
+        # --convert <文件>：命令行预转换（2026-12-24）
+        #
+        # 两个用途：
+        #   ① 验证打包版真的能调 msconvert —— 这是自检做不到的，
+        #      自检只能静态查命令构造，真转换需要样本和一个装了
+        #      ProteoWizard 的机器。
+        #   ② 用户手上有一批 .raw 要处理时，可以先在命令行转好，
+        #      省得在界面里一个个点。转换结果和界面共用同一份缓存，
+        #      转完再打开界面选同一个文件就是秒开。
+        i = sys.argv.index("--convert")
+        if i + 1 >= len(sys.argv):
+            print("用法：MolPredict.exe --convert <质谱文件>")
+            sys.exit(2)
+        sys.exit(_cli_convert(sys.argv[i + 1]))
 
     # ⚠️ 高分屏缩放：Qt6 默认就开着，不要再设 AA_UseHighDpiPixmaps
     #    那个枚举在 Qt6 已废弃，设了只会刷一条 DeprecationWarning。
@@ -3212,7 +4062,31 @@ def main():
 
     w = MainWindow()
     w.show()
+
+    # 启动后顺手清掉转换缓存里的垃圾（后台跑，不挡界面）
+    # 主要清两类：① 旧版本留下的 s005_* 随机目录（实测累积 38 个 / 2470 MB）
+    # ② 超过 7 天没碰过的转换产物
+    _sweep_convert_cache()
+
     sys.exit(app.exec())
+
+
+def _sweep_convert_cache():
+    """后台清理转换缓存。失败无所谓，不能影响启动。"""
+    import threading
+
+    def _job():
+        try:
+            import spectra
+            info = spectra.cleanup_convert_cache(keep_days=7)
+            if info["removed"]:
+                print(f"[convert] 清理了 {info['removed']} 个过期目录，"
+                      f"释放 {info['freed_mb']} MB")
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_job, daemon=True)
+    t.start()
 
 
 if __name__ == "__main__":

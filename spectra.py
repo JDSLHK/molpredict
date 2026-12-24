@@ -12,10 +12,15 @@
 
 from __future__ import annotations
 
+import glob
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 
 # 常见 ProteoWizard 安装位置（与 S-003 ms-viewer 保持一致）
 MSCONVERT_CANDIDATES = [
@@ -151,7 +156,14 @@ def clear_cache():
 
 
 def find_msconvert() -> str:
-    """找一个可用的 msconvert.exe，找不到返回空串。"""
+    """找一个可用的 msconvert.exe，找不到返回空串。
+
+    查找顺序：用户在弹窗里指定过的 → 常见安装位置 → PATH。
+    用户指定的排最前，因为装了两个版本、或装在 D 盘时，
+    只有用户自己知道该用哪个。
+    """
+    if _MSCONVERT_OVERRIDE and os.path.exists(_MSCONVERT_OVERRIDE):
+        return _MSCONVERT_OVERRIDE
     for cand in MSCONVERT_CANDIDATES:
         if os.path.exists(cand):
             return cand
@@ -159,7 +171,102 @@ def find_msconvert() -> str:
     return which or ""
 
 
+# 用户在弹窗里手动指定的 msconvert 路径（2026-12-24 加）
+# 模块级变量而不是参数穿透：ensure_readable 是在 solve.py 深处被调的，
+# 一路上加参数会污染所有中间函数签名。
+_MSCONVERT_OVERRIDE = ""
+
+
+def set_msconvert_override(path: str):
+    """记住用户指定的 msconvert 路径（空串表示恢复自动查找）。"""
+    global _MSCONVERT_OVERRIDE
+    _MSCONVERT_OVERRIDE = path or ""
+
+
+def get_msconvert_override() -> str:
+    return _MSCONVERT_OVERRIDE
+
+
+
 MS_OUT_EXT = ".mzML"
+
+# ── .raw 转换缓存（2026-12-24 加）────────────────────────────────────
+# 🚨 为什么要加（泰哥提「加个进度条」时顺带查出来的真问题）
+# ------------------------------------------------------------------
+# 原来 ensure_readable() 每调一次就 mkdtemp + 跑一遍 msconvert，没有任何缓存。
+# 而一次分析会调它 2~3 次：
+#     get_ms1_index() → ensure_readable()   第 1 次
+#     get_ms2_index() → ensure_readable()   第 2 次
+#     find_mz_spectrum() → get_ms1_index()  命中内存缓存，但 key 用
+#                                          _file_key(readable)，路径每次都
+#                                          不同 → 内存缓存也失效，第 3 次
+#
+# 实测同一个 .raw 连续调用两次：
+#     第一次 7.8s  -> ...\Temp\s005_xmtdzvn4\Blk_01_POS.mzML
+#     第二次 7.9s  -> ...\Temp\s005_jxcr283q\Blk_01_POS.mzML   ← 白转一遍
+#
+# 更糟的是 mkdtemp 建的目录**从来没人删**：实测累积 38 个、2470 MB。
+# 用户每分析一次就复制一份 65 MB 的 mzML 到临时目录，磁盘悄悄被吃掉。
+#
+# 修法三件事：
+#   ① 输出目录按「源文件路径+大小+修改时间」哈希固定下来，不再随机
+#   ② 命中缓存且产物存在 → 直接返回，一次分析只转一次
+#   ③ 加锁：MS1/MS2 两个索引线程并发进来时，第二个等第一个转完再复用
+_CONVERT_CACHE: dict[str, str] = {}
+_CONVERT_LOCK = threading.Lock()
+
+CONVERT_DIR_NAME = "MolPredict_convert"
+
+
+def convert_root() -> str:
+    """转换结果的固定根目录。
+
+    放在系统临时目录下而不是用户目录：
+      - 临时目录可能被系统清理，本来也不该长期保留 —— 删了重新转就行
+      - 不污染用户文档目录
+    """
+    return os.path.join(tempfile.gettempdir(), CONVERT_DIR_NAME)
+
+
+def _convert_dir_for(src: str) -> str:
+    """按源文件身份算一个固定子目录名。
+
+    用「绝对路径 + 大小 + mtime」哈希，而不是只用文件名：
+    两份同名不同目录的 .raw（比如 POS/NEG 各一份）要分开缓存。
+    """
+    st = os.stat(src)
+    ident = f"{os.path.abspath(src).lower()}|{st.st_size}|{st.st_mtime_ns}"
+    h = hashlib.sha1(ident.encode("utf-8")).hexdigest()[:16]
+    base = re.sub(r"[^0-9A-Za-z_.-]", "_", os.path.splitext(os.path.basename(src))[0])
+    return os.path.join(convert_root(), f"{base}_{h}")
+
+
+def cached_readable(path: str) -> str:
+    """已转换好的产物路径；没有则返回空串。
+
+    界面选一个 .raw 时先问这个 —— 有缓存就不用真转，直接提示
+    「已转换过，直接用」。
+    """
+    if os.path.splitext(path)[1].lower() in (".mzxml", ".mzml"):
+        return path if os.path.exists(path) else ""
+    if not os.path.exists(path):
+        return ""
+    try:
+        d = default_convert_dir(path)
+    except OSError:
+        return ""
+    out = os.path.join(d, os.path.splitext(os.path.basename(path))[0] + MS_OUT_EXT)
+    return out if os.path.exists(out) and os.path.getsize(out) > 0 else ""
+
+
+def default_convert_dir(src: str) -> str:
+    """给某个源文件推荐的输出目录（界面弹窗里的默认值）。
+
+    必须是**每个文件一个子目录**，不能直接用 convert_root()：
+    不然两份 .raw 转换出来的 .mzML 会撞名（同名不同目录的 POS/NEG 很常见），
+    后转的那份会覆盖先转的，缓存判定也会张冠李戴。
+    """
+    return _convert_dir_for(src)
 
 
 def build_msconvert_cmd(msconvert: str, src: str, out_dir: str) -> list:
@@ -174,18 +281,266 @@ def build_msconvert_cmd(msconvert: str, src: str, out_dir: str) -> list:
     正确写法是传**开关**：--mzML / --mzXML（见 msconvert --help）。
     统一走 mzML：pyteomics 两种都能读，而 .wiff 只能转 mzML，
     少一条分支就少一处出错的地方。
+
+    `-v` 是为了拿进度（2026-12-24 加）：不带它 msconvert 只在结束时
+    打印结果；带上它会用 \\r 覆写输出 `writing spectra: 1270/9254`。
     """
     return [
         msconvert, src, "-o", out_dir, "--mzML",
         "--mz64", "--inten64",
         "--filter", "peakPicking vendor",
+        "-v",
     ]
 
 
-def ensure_readable(path: str) -> str:
-    """保证有一个可读的 mzXML/mzML。.raw 会先转换。
+# msconvert -v 的进度行：
+#   writing spectra: 1270/9254       ← 真正的百分比
+#   writing chromatograms: 1/1       ← 色谱图，占比很小
+#   writing indexes: 1/0             ← 收尾
+_PROG_SPECTRA = re.compile(r"writing spectra:\s*(\d+)\s*/\s*(\d+)")
+_PROG_OTHER = re.compile(r"writing (chromatograms|indexes):\s*(\d+)\s*/\s*(\d+)")
+
+# 各阶段在总进度里占的权重（凭实测 7.5s 的耗时分布估的）
+# 谱图占绝大部分时间；色谱图和索引几乎是瞬间。
+_W_SPECTRA = 0.9
+_W_TAIL = 0.1
+
+
+def _parse_progress_line(line: str):
+    """从一行 msconvert 输出里解析出进度。解不出返回 None。
+
+    Returns: (fraction, text) 或 None
+    """
+    m = _PROG_SPECTRA.search(line)
+    if m:
+        done, total = int(m.group(1)), int(m.group(2))
+        if total > 0:
+            return (_W_SPECTRA * done / total,
+                    f"正在转换质谱图 {done:,} / {total:,}")
+    m = _PROG_OTHER.search(line)
+    if m:
+        what = "色谱图" if m.group(1) == "chromatograms" else "文件索引"
+        done, total = int(m.group(2)), int(m.group(3))
+        # 尾段统一按完成度往里推，不要因为 total=0 就卡在 90%
+        frac = _W_SPECTRA + _W_TAIL * (min(done / total, 1.0) if total else 0.5)
+        return (frac, f"正在写入{what}")
+    return None
+
+
+def _run_msconvert(cmd: list, progress=None, timeout: float = 1800.0,
+                   should_stop=None):
+    """跑 msconvert，边跑边把进度喂给 progress 回调。
+
+    为什么不能像原来那样 subprocess.run(capture_output=True)：
+    那样要等进程结束才拿到全部输出，中间 7 秒界面只能干等，
+    连「转了百分之几」都显示不了。
+
+    msconvert 的进度是用 \\r 覆写同一行的（不是 \\n），
+    所以只能按字符读、遇到 \\r 或 \\n 就切一行 —— 按行迭代会等到
+    整个转换结束才吐出第一行。
+
+    Returns: (returncode, 输出尾部)
+
+    should_stop: 可选回调，返回 True 就杀掉进程、抛「已取消」。
+                 大文件转换可能几分钟，不给取消按钮说不过去。
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,   # 合并，避免两个管道互相阻塞
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=0,
+    )
+
+    lines: list[str] = []
+    buf: list[str] = []
+    deadline = time.monotonic() + timeout
+    last_emit = 0.0
+    last_frac = 0.0      # ⚠️ 进度必须单调不减，见下面注释
+
+    def _emit(line: str):
+        nonlocal last_emit, last_frac
+        lines.append(line)
+        if len(lines) > 300:
+            del lines[:150]
+        if progress is None:
+            return
+        got = _parse_progress_line(line)
+        if got is None:
+            return
+        frac, text = got
+        # 🚨 进度不能倒退（2026-12-24 实测发现）
+        # --------------------------------------
+        # msconvert 收尾阶段会打印：
+        #     writing chromatograms: 1/1      → 我算 100%
+        #     writing indexes: 1/0            → total=0，我按 50% 兜底 → 95%
+        # 结果界面上的进度条从 100% 弹回 95%，看着像卡住重来了。
+        # 这几个阶段本来就是瞬间完成，没必要让数字往回走。
+        if frac < last_frac:
+            frac = last_frac
+        last_frac = frac
+
+        # 限流：msconvert 一秒能刷十几次，转成 Qt 信号会淹没主线程
+        now = time.monotonic()
+        if now - last_emit < 0.05:
+            return
+        last_emit = now
+        progress(frac, text)
+
+    cancelled = False
+    try:
+        while True:
+            if should_stop is not None and should_stop():
+                cancelled = True
+                proc.kill()
+                break
+            ch = proc.stdout.read(1)
+            if ch == "":
+                break
+            if ch in ("\r", "\n"):
+                line = "".join(buf).strip()
+                buf.clear()
+                if line:
+                    _emit(line)
+            else:
+                buf.append(ch)
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise SpectrumUnavailableError(
+                    f"msconvert 转换超时（超过 {timeout / 60:.0f} 分钟）。"
+                    f"文件可能太大，或磁盘太慢。"
+                )
+        if not cancelled:
+            tail = "".join(buf).strip()
+            if tail:
+                _emit(tail)
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        proc.wait()
+
+    if cancelled:
+        raise SpectrumUnavailableError("转换已取消。")
+
+    return proc.returncode, "\n".join(lines[-8:])
+
+
+# msconvert 失败时真正说明了原因的行。它输出里 80% 是启动 banner
+# （format / filters / filenames…），只有这几类行含真正的错误。
+_ERR_PAT = re.compile(
+    r"\[ReaderFail\]|\[FileFail\]|\[WriterFail\]|\[SpectrumList.*?Fail\]|"
+    r"\bError\b|\berror:|cannot |could not |unable to |not found|"
+    r"don't know how to read|No such file|Access is denied|拒绝访问",
+    re.I,
+)
+
+
+def explain_error(raw: str) -> str:
+    """把 msconvert 的英文报错翻成「发生了什么 + 该怎么办」。
+
+    2026-12-24 加。用户看到的是
+        [ReaderFail] don't know how to read E:\\...\\x.raw
+    这句话既没说明白问题，也没给出下一步。而这个软件的用户是拿仪器
+    出数据的人，不是读 ProteoWizard 日志的人。
+
+    只覆盖真正会遇到的几类；认不出来的原样返回（宁可给原文，
+    也不能瞎猜一个原因误导人）。
+    """
+    low = raw.lower()
+    if "don't know how to read" in low or "unknown file format" in low:
+        return (
+            "msconvert 认不出这个文件的内容。\n"
+            "常见原因：\n"
+            "  · 文件其实不是 .raw，只是改了扩展名\n"
+            "  · .raw 文件不完整（拷贝时被中断，或还没从仪器拷完）\n"
+            "  · Thermo 的 .raw 需要 Xcalibur 的数据文件格式版本较新，"
+            "ProteoWizard 版本太旧读不了 —— 升级 ProteoWizard 试试\n"
+            "可以先在 Xcalibur / MassHunter 里打开确认文件是好的。"
+        )
+    if "access is denied" in low or "拒绝访问" in raw:
+        return (
+            "文件或输出目录被占用 / 没有权限。\n"
+            "最常见的原因：这个 .raw 正在 Xcalibur、MassHunter 或"
+            "别的软件里打开着。先把那程序里的文件关掉再试。\n"
+            "如果输出目录在 C 盘根目录或系统目录，换一个自己的目录。"
+        )
+    if "no such file" in low or "cannot find" in low or "系统找不到" in raw:
+        return "找不到文件。可能在选择之后被移动、重命名或删除了。"
+    if "disk" in low and ("full" in low or "space" in low):
+        return "磁盘空间不足。转换结果和源文件差不多大，换个盘或清理空间。"
+    return raw
+
+
+def distill_error(lines: str) -> str:
+    """从 msconvert 的输出里挑出真正说明原因的行。
+
+    🚨 为什么要挑（2026-12-24 实测截图发现）
+    --------------------------------------
+    直接把最后 8 行贴给用户，看到的是一堆启动 banner：
+
+        msconvert 转换失败（返回码 1）。
+        spectrum list filters:
+        peakPicking vendor
+        chromatogram list filters:
+        filenames:
+        E:\\...\\_not_a_ms_file.raw
+        processing file: E:\\...\\_not_a_ms_file.raw
+        [ReaderFail] don't know how to read E:\\...\\_not_a_ms_file.raw
+
+    八行里只有最后一行有用。用户读到的是「转换失败」加一串看不懂的
+    配置回显，最该看到的那句被挤到最底下，窗口还得拉高才能看全。
+
+    挑不出来就退回原始输出（宁可多给，不能藏掉信息）。
+    """
+    if not lines:
+        return ""
+    keep = []
+    for ln in lines.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        # 「Error processing file X」是 msconvert 的**汇总行**，
+        # 它上面那句才是根因（比如 [ReaderFail] don't know how to read）。
+        # 两句都留着，用户会以为是两个不同的问题。
+        if s.lower().startswith("error processing file"):
+            continue
+        if _ERR_PAT.search(s):
+            keep.append(s)
+    if not keep:
+        return lines.strip()
+    # 同一句重复出现时去重（banner 里的路径常出现三次）
+    out = []
+    for s in keep:
+        if s not in out:
+            out.append(s)
+    return "\n".join(out[-4:])
+
+
+def ensure_readable(path: str, progress=None, msconvert: str | None = None,
+                    out_dir: str | None = None, force: bool = False,
+                    should_stop=None) -> str:
+    """保证有一个可读的 mzXML/mzML。.raw 会先转换（带缓存）。
+
+    Args:
+        path:       源文件
+        progress:   可选回调 progress(fraction|None, 说明文字)。
+                    fraction 为 None 表示「进度算不出来」，界面应显示
+                    不确定态的忙碌条 + 已用时间。
+        msconvert:  指定 msconvert.exe（界面弹窗里用户确认/改过的路径）
+        out_dir:    指定转换输出目录（界面弹窗里用户确认/改过的路径）
+        force:      忽略缓存重转
+        should_stop: 可选回调，返回 True 时中止转换并抛「转换已取消」。
+                    大文件要转几分钟，不给取消按钮说不过去。
 
     Returns: 可读文件路径
+
+    ⚠️ 缓存命中的判定是「产物存在且非空」。只判目录存在是不够的 ——
+       msconvert 中途被杀会留下空文件或半截文件，那种状态下读谱会
+       报出莫名其妙的解析错误，比重新转一遍难查得多。
     """
     if not os.path.exists(path):
         raise SpectrumUnavailableError(f"文件不存在：{path}")
@@ -200,42 +555,200 @@ def ensure_readable(path: str) -> str:
         return path
 
     # .raw / .wiff 需要转换
-    msconvert = find_msconvert()
+    msconvert = msconvert or find_msconvert()
     if not msconvert:
         raise SpectrumUnavailableError(
-            "要读 .raw 需要 ProteoWizard msconvert。"
-            "没找到 msconvert.exe。请装 ProteoWizard，"
-            "或先把 .raw 转成 .mzXML 再用。"
+            "要读 .raw 需要 ProteoWizard msconvert。\n"
+            "没找到 msconvert.exe。请装 ProteoWizard（proteowizard.sourceforge.io），"
+            "装完后重新选一次文件即可；也可以在弹窗里直接指定 msconvert.exe 的位置。\n"
+            "或者先把 .raw 转成 .mzXML 再用。"
         )
-
-    out_dir = tempfile.mkdtemp(prefix="s005_")
-    out_ext = MS_OUT_EXT
-    base = os.path.splitext(os.path.basename(path))[0]
-    cmd = build_msconvert_cmd(msconvert, path, out_dir)
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-    except subprocess.TimeoutExpired:
-        raise SpectrumUnavailableError("msconvert 转换超时（超过 30 分钟）")
-    if p.returncode != 0:
-        tail = (p.stderr or "")[-400:]
-        raise SpectrumUnavailableError(f"msconvert 转换失败：{tail}")
-
-    out_path = os.path.join(out_dir, base + out_ext)
-    if not os.path.exists(out_path):
-        # ⚠️ msconvert 有些情况会「跳过文件但返回 0」（比如文件被占用、
-        #    或输入格式认不出来）。所以不能只看 returncode，必须验产物。
-        #    报错时把目录里的实际内容列出来，否则用户和我都只能靠猜。
-        try:
-            got = os.listdir(out_dir)
-        except OSError:
-            got = []
+    if not os.path.exists(msconvert):
         raise SpectrumUnavailableError(
-            f"msconvert 没有生成预期文件。\n"
-            f"期望：{out_path}\n"
-            f"实际目录内：{got or '（空）'}\n"
-            f"如果是空目录，可能是文件正被其它程序占用，或 msconvert 认不出这个文件。"
+            f"指定的 msconvert 不存在：{msconvert}\n"
+            f"请在弹窗里重新指定，或安装 ProteoWizard。"
         )
-    return out_path
+
+    base = os.path.splitext(os.path.basename(path))[0]
+    target_dir = out_dir or _convert_dir_for(path)
+    out_path = os.path.join(target_dir, base + MS_OUT_EXT)
+    cache_key = f"{os.path.abspath(path).lower()}|{os.path.abspath(target_dir).lower()}"
+
+    def _hit() -> str:
+        hit = _CONVERT_CACHE.get(cache_key)
+        if hit and os.path.exists(hit) and os.path.getsize(hit) > 0:
+            return hit
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            _CONVERT_CACHE[cache_key] = out_path
+            return out_path
+        return ""
+
+    # ── 快路径：缓存命中，不抢锁 ──
+    if not force:
+        got = _hit()
+        if got:
+            _touch_dir(target_dir)   # 让清理逻辑知道「这个还在用」
+            return got
+
+    # ── 慢路径：抢锁。MS1/MS2 两个线程可能同时进来 ──
+    # 后到的那个在锁上等，等到了再查一次缓存 —— 前一个已经转好了。
+    with _CONVERT_LOCK:
+        if not force:
+            got = _hit()
+            if got:
+                _touch_dir(target_dir)
+                return got
+
+        os.makedirs(target_dir, exist_ok=True)
+        if progress is not None:
+            try:
+                size_mb = os.path.getsize(path) / 1e6
+                progress(None, f"正在转换 {os.path.basename(path)}（{size_mb:.0f} MB）…")
+            except OSError:
+                pass
+
+        # 🚨 先转到「暂存子目录」，成功了再改名到最终位置（2026-12-24）
+        # ------------------------------------------------------------------
+        # 直接让 msconvert 写 out_path 有个隐患：它先创建文件、再往里写。
+        # 中途被杀（用户点取消、程序崩了、断电）就留下一个几十 MB 的半截文件。
+        # 而缓存判定是「存在且非空」—— 半截文件完全满足这个条件，下次直接
+        # 拿去读，pyteomics 抛 "not a well-formed mzML"，用户看到的报错跟
+        # 「文件格式不对」一模一样，根本猜不到是上次没转完。
+        #
+        # 用暂存目录 + os.replace：改名是原子操作，要么是完整成品，
+        # 要么根本没有 out_path。半截文件永远只存在于暂存目录里，
+        # 失败时连目录一起删掉。
+        stage = os.path.join(target_dir, f".staging_{os.getpid()}")
+        shutil.rmtree(stage, ignore_errors=True)
+        os.makedirs(stage, exist_ok=True)
+        cmd = build_msconvert_cmd(msconvert, path, stage)
+        try:
+            try:
+                rc, tail = _run_msconvert(cmd, progress=progress,
+                                          should_stop=should_stop)
+            except BaseException:
+                raise
+            if rc != 0:
+                raise SpectrumUnavailableError(
+                    f"msconvert 转换失败（返回码 {rc}）。\n"
+                    f"{explain_error(distill_error(tail))}"
+                )
+            stage_out = os.path.join(stage, base + MS_OUT_EXT)
+            if not os.path.exists(stage_out) or os.path.getsize(stage_out) == 0:
+                # ⚠️ msconvert 有些情况会「跳过文件但返回 0」（比如文件被占用、
+                #    或输入格式认不出来）。所以不能只看 returncode，必须验产物。
+                #    报错时把目录里的实际内容列出来，否则用户和我都只能靠猜。
+                try:
+                    got = os.listdir(stage)
+                except OSError:
+                    got = []
+                raise SpectrumUnavailableError(
+                    f"msconvert 没有生成预期文件。\n"
+                    f"期望：{stage_out}\n"
+                    f"实际目录内：{got or '（空）'}\n"
+                    f"如果是空目录，可能是文件正被其它程序占用，或 msconvert 认不出这个文件。"
+                )
+            # 同一块盘上 os.replace 是原子的；万一目标被占用会抛 OSError，
+            # 下面统一兜成可读的报错。
+            os.replace(stage_out, out_path)
+        except OSError as e:
+            raise SpectrumUnavailableError(
+                f"转换结果写入失败：{e}\n目标目录：{target_dir}\n"
+                f"可能是磁盘满了，或该目录没有写权限。"
+            )
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+        _CONVERT_CACHE[cache_key] = out_path
+        _touch_dir(target_dir)
+        return out_path
+
+
+def _touch_dir(d: str):
+    """更新目录修改时间，让清理逻辑知道它还在被使用。"""
+    try:
+        os.utime(d, None)
+    except OSError:
+        pass
+
+
+def cleanup_convert_cache(keep_days: float = 7.0) -> dict:
+    """清掉不再需要的转换产物。返回 {"removed": n, "freed_mb": x}。
+
+    清两类：
+      ① 旧版本留下的 s005_* 随机目录 —— 那些永远不会被复用，
+         而且实测累积了 38 个、2470 MB
+      ② MolPredict_convert 下超过 keep_days 没碰过的条目
+
+    什么时候调：程序启动时（后台线程，不挡界面）和退出时。
+    """
+    removed = 0
+    freed = 0
+
+    def _size(p: str) -> int:
+        total = 0
+        for root, _, files in os.walk(p):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        return total
+
+    def _drop(p: str):
+        nonlocal removed, freed
+        try:
+            s = _size(p)
+            shutil.rmtree(p, ignore_errors=True)
+            if not os.path.exists(p):
+                removed += 1
+                freed += s
+        except OSError:
+            pass
+
+    tmp = tempfile.gettempdir()
+
+    # ① 老版本遗留的随机目录
+    for d in glob.glob(os.path.join(tmp, "s005_*")):
+        if os.path.isdir(d):
+            _drop(d)
+
+    # ② 我们自己缓存目录里的过期条目
+    root = convert_root()
+    if os.path.isdir(root):
+        cutoff = time.time() - keep_days * 86400
+        for name in os.listdir(root):
+            d = os.path.join(root, name)
+            if not os.path.isdir(d):
+                continue
+            try:
+                if os.path.getmtime(d) < cutoff:
+                    _drop(d)
+            except OSError:
+                pass
+
+    return {"removed": removed, "freed_mb": round(freed / 1e6, 1)}
+
+
+def convert_cache_info() -> dict:
+    """转换缓存占了多少空间（给界面显示 / 排错用）。"""
+    root = convert_root()
+    total = 0
+    n = 0
+    if os.path.isdir(root):
+        for name in os.listdir(root):
+            d = os.path.join(root, name)
+            if not os.path.isdir(d):
+                continue
+            n += 1
+            for r, _, files in os.walk(d):
+                for f in files:
+                    try:
+                        total += os.path.getsize(os.path.join(r, f))
+                    except OSError:
+                        pass
+    return {"count": n, "size_mb": round(total / 1e6, 1), "root": root}
+
 
 
 def load_spectra(path: str, ms_level: int = 1, limit: int | None = None):

@@ -35,6 +35,7 @@ _*.png
 _s*.png
 _mz*.png
 _title.png
+_shots/
 
 # 编辑器
 .vscode/
