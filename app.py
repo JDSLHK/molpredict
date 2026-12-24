@@ -3274,6 +3274,8 @@ class MainWindow(QMainWindow):
         # 判定是污染时，表格里那行「phthalic anhydride」会被读成答案，
         # 得在表格上方先说清这是假设性结论。
         _pv = (res.get("_pollution") or {}).get("verdict")
+        _pinfo = res.get("_pollution") or {}
+        _podd = bool(_pinfo.get("too_wide") or _pinfo.get("gradient_like"))
         if _pv == "pollute":
             self.cand_hint.setText(
                 "⚠ 干扰诊断认为这个峰可能是背景污染。下面这些分子式，"
@@ -3288,6 +3290,19 @@ class MainWindow(QMainWindow):
                 "参考价值有限。")
             self.cand_hint.setStyleSheet(
                 f"color:{POLLUTE_STYLE['early'][0]};")
+        elif _podd:
+            # 形状异常但还没定案的 suspect（2026-12-24）
+            # --------------------------------------
+            # 这一档最容易读错：表格里列着 5 个分子式，第一个还带
+            # 「可能 5 个」的展开箭头，看起来像有答案。但如果我们
+            # 已经在说明「这形状不像单个化合物」，那这些分子式只是
+            # 「假如它是真的」的产物，不能当结果看。
+            self.cand_hint.setText(
+                "⚠ 这个信号的形状可能不正常（不像单个化合物的峰）。"
+                "下面这些分子式，是在「假设它真的是样品成分」的前提下"
+                "推出来的 —— 先看左侧的诊断卡片。")
+            self.cand_hint.setStyleSheet(
+                f"color:{POLLUTE_STYLE['suspect'][0]};")
         else:
             self.cand_hint.setText(
                 "选中任意一行，下面会列出这个分子式对应的全部可能化合物。")
@@ -3336,8 +3351,19 @@ class MainWindow(QMainWindow):
         # ⚠️ 污染/死体积峰时状态栏也不许报分数（2026-12-24）——
         # 否则左上角徽章写着「先看污染诊断」，底下状态栏还在说
         # 「完成：C8H4O3（低可信 36 分）」，等于又把它当答案了。
+        #
+        # 🚨 「形状异常」的 suspect 同理（2026-12-24 第二批）
+        # ------------------------------------------
+        # 那时徽章写「先看形状」、评分板写「这次不打分」，
+        # 状态栏再报「低可信 34 分」就是第三套口径，又回去了。
         _pol2 = res.get("_pollution") or {}
-        if _pol2.get("verdict") in ("pollute", "early"):
+        _odd2 = bool(_pol2.get("too_wide") or _pol2.get("gradient_like"))
+        if _pol2.get("verdict") in ("pollute", "early") or _odd2:
+            if _odd2 and _pol2.get("verdict") == "suspect":
+                self._set_status(
+                    "这个信号的形状可能不正常（不像单个化合物的峰），"
+                    "先看左侧的诊断卡片。")
+                return
             try:
                 import pollution as _pl
                 _vt = _pl.verdict_label(_pol2.get("verdict"))
@@ -3433,15 +3459,23 @@ class MainWindow(QMainWindow):
         # 继续分析」，并且明说下面的分子式只是"如果它是真的"会是什么。
         _pol = res.get("_pollution") or {}
         _v = _pol.get("verdict")
-        if _v in ("pollute", "early"):
-            # ⚠️ 别在这里和 rel_note 里说同一个意思（2026-12-24 看截图发现）
-            # ------------------------------------------------------
-            # 第一版徽章下写「这个峰更像背景污染，下面候选…不用看」，
-            # 评分板里又写「评分是在假设…前提下算的，这个分数不成立」，
-            # 两段话位置相邻、意思重叠，白占一块高度。
-            #
-            # 分工：徽章只给**一句话定位**，评分板承担**完整解释**。
-            # rel_note 留空 —— 它的内容已经由评分板说完了。
+
+        # 🚨 「形状异常」的 suspect 也不能给分数（2026-12-24 看截图发现）
+        # ----------------------------------------------------------
+        # 加了「极宽」和「梯度跟随型」两条判据后，多了一种情况：
+        #     判 suspect，但理由是「这个信号的形状不像单个化合物的峰」。
+        # 截图里 102.0918 就是这样：
+        #     左上角「34 分 · 低可信 · 证据不足，别直接采信」
+        #     下方「这个信号的形状不正常…不像单个化合物的峰」
+        # 34 分看起来像「这次分析质量一般」，实际意思是「这个峰可能
+        # 根本不是样品成分」—— 完全不同的处境，用户会读错。
+        #
+        # 所以这两种形状异常也走「不打分」，但不改徽章口径 ——
+        # 它毕竟还是 suspect，不是已经判定的污染，说「先看污染诊断」
+        # 太重了。徽章写「先看形状」，把解释交给评分板。
+        _odd_shape = bool(_pol.get("too_wide") or _pol.get("gradient_like"))
+
+        if _v in ("pollute", "early") or _odd_shape:
             if _v == "pollute":
                 self.rel_badge.setText("先看污染诊断")
                 self.score_board.set_blocked(
@@ -3450,15 +3484,38 @@ class MainWindow(QMainWindow):
                     "既然它更可能是背景污染，这个分数就不成立。\n\n"
                     "右边那些分子式和化合物，也都是在同一个假设下推出来的 —— "
                     "先看下面的干扰诊断卡片。")
-            else:
+            elif _v == "early":
                 self.rel_badge.setText("先看位置")
                 self.score_board.set_blocked(
                     "这次不打分。\n\n"
                     "峰顶落在死体积区，更像随流动相一起冲出来的东西，"
                     "不是柱上分离出来的成分。\n\n"
                     "先看下面的位置诊断卡片。")
+            else:
+                # suspect + 形状异常：分数同样不该出现
+                self.rel_badge.setText("先看形状")
+                if _pol.get("too_wide"):
+                    self.score_board.set_blocked(
+                        "这次不打分。\n\n"
+                        "这个信号的半高宽占了小半条梯度 —— 那不是单个化合物"
+                        "洗脱出来该有的形状，所以「分子式推得准不准」这个"
+                        "问题已经不重要了。\n\n"
+                        "它可能是几个组分连着流出，也可能是背景在随梯度"
+                        "持续洗出。先看下面的形状诊断卡片。")
+                else:
+                    self.score_board.set_blocked(
+                        "这次不打分。\n\n"
+                        "这个信号从头到尾都测得到、幅度却很低，中段还鼓成"
+                        "一个宽包 —— 这种「强度不固定」的样子不像洗脱出来"
+                        "的化合物，更像背景跟着梯度在变。\n\n"
+                        "先看下面的形状诊断卡片。")
             self.rel_note.setText("")
-            _pc = POLLUTE_STYLE["pollution" if _v == "pollute" else "early"]
+            if _v == "pollute":
+                _pc = POLLUTE_STYLE["pollution"]
+            elif _v == "early":
+                _pc = POLLUTE_STYLE["early"]
+            else:
+                _pc = POLLUTE_STYLE["suspect"]
             self.rel_badge.setStyleSheet(
                 f"background:{_pc[1]}; color:{_pc[0]}; border-radius:9px;"
                 f" padding:3px 14px; font-weight:700; font-size:8.5pt;"
@@ -3654,7 +3711,25 @@ class MainWindow(QMainWindow):
 
         lines = []
         # ① 结论一句话
+        #
+        # 🚨 suspect 的内部成因不一样，措辞不能一概而论（2026-12-24）
+        # --------------------------------------------------
+        # 加了「极宽」和「梯度跟随型」两条判据后，suspect 至少有四种来源，
+        # 而它们的确定程度差别很大：
+        #   形态很像但库里没有      → 我们说不出它是什么，只能说可疑
+        #   形态一般但库命中        → 身份对上了，只是形状不典型
+        #   宽到 40%+ 但库里没有    → **形状本身已经不像正常色谱峰了**
+        #   贴地铺满 + 宽鼓包       → 看着像梯度跟随型污染，但没身份
+        # 第三种最容易被用户低估（「可疑」听起来像没事），必须单独说重一点。
         hit = info.get("lib_hit")
+        _shape = info.get("shape") or {}
+        _very_wide = (float(_shape.get("w50_frac") or 0) >= 0.40
+                      and float(_shape.get("detect_rate") or 0) >= 0.90)
+        _gradient = (float(_shape.get("detect_rate") or 0) >= 0.90
+                     and float(_shape.get("med_ratio") or 1) < 0.12
+                     and float(_shape.get("w50_frac") or 0) >= 0.08
+                     and float(_shape.get("w10_frac") or 0) >= 0.20)
+
         if verdict == "pollute" and hit:
             lines.append(
                 f"<b>这个 m/z 很可能是背景污染，而不是样品成分。</b> "
@@ -3662,6 +3737,16 @@ class MainWindow(QMainWindow):
         elif verdict == "pollute":
             lines.append("<b>这个 m/z 的形态像背景污染。</b>"
                          "但库里没有能对上的已知污染物。")
+        elif verdict == "suspect" and _very_wide:
+            lines.append(
+                "<b>这个信号的形状不正常，但库里没有能对上的条目。</b>"
+                "它的半高宽占了小半条梯度 —— 单凭这一点就不像单个化合物的峰，"
+                "不过说不出它具体是什么，所以只到这里。")
+        elif verdict == "suspect" and _gradient:
+            lines.append(
+                "<b>这个信号像是随梯度一起变化的背景，但还不能定案。</b>"
+                "它从头到尾都测得到、幅度却很低，中段还鼓成一个宽包 —— "
+                "这种「强度不固定」的样子不像洗脱出来的化合物。")
         elif verdict == "suspect":
             lines.append("<b>这个 m/z 有些可疑，但还不能确定是污染。</b>")
         elif verdict == "early":

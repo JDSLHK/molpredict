@@ -16,6 +16,8 @@ sys.stdout.reconfigure(encoding="utf-8") if hasattr(
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import numpy as np
+
 import contaminant as C
 import pollution as P
 
@@ -314,13 +316,28 @@ print("=" * 78)
 #     165.0513  med 12.7%  >10% 58.0%  58 分
 # 它们的共同点：中位数 12~16%（不是 40%+），峰后没有拖尾。
 #
-# 造一个这样的峰：中间一大片在 60% 强度（宽峰），两侧近 0。
+# 造一个这样的峰。
+#
+# ⚠️ 注意「宽」的正确含义（2026-12-24 修正造数据方式）
+# --------------------------------------------------
+# 第一版造的是「中间 41% 的扫描都在 60% 强度」的**平顶**，
+# 于是 w50% 刚好 40%，撞上了新加的「极宽」判据。
+#
+# 但实测的 140.0022 / 158.0128 不是那个样子：
+#     above10 59.5% 而 med 只有 13.7%
+# 如果 59.5% 的扫描都在中高位，中位数不可能只有 13.7%。
+# 真实形状是「**短促的尖峰 + 一条 10~15% 的长尾**」——
+# 长尾让 above10 变高，但它只占 12% 强度，所以中位数被拉低；
+# 半高宽只覆盖尖峰那一小段，所以 w50% 很小。
+#
+# 这正好说明：above10 高 ≠ 峰宽。造数据必须照实测形状来，
+# 否则测的就不是真实风险。
 wide = []
 for i in range(100):
-    if 30 <= i <= 70:
-        v = 6e5                  # 峰顶平台，占 41% 的扫描
-    elif 20 <= i < 30 or 70 < i <= 80:
-        v = 1e5
+    if 45 <= i <= 55:
+        v = 6e5                  # 尖峰，只占 11% 的扫描
+    elif 15 <= i < 45 or 55 < i <= 85:
+        v = 1.2e5                # 10~15% 的长尾，占 60% 的扫描
     else:
         v = 2e3
     wide.append((i * 0.1, v))
@@ -330,6 +347,8 @@ ok("宽真实峰的 above10 确实很高（暴露风险的前提）",
    sh_w["above10"] > 0.55, f">10% = {sh_w['above10']*100:.0f}%")
 ok("但中位数不高（峰后是基线，没有拖尾）",
    sh_w["med_ratio"] < 0.25, f"med = {sh_w['med_ratio']*100:.0f}%")
+ok("半高宽只覆盖尖峰那一小段（above10 高不等于峰宽）",
+   sh_w["w50_frac"] < 0.20, f"w50% = {sh_w['w50_frac']*100:.0f}%")
 
 r11 = P.judge(e_wide, hits=[{"name": "a real metabolite"}])
 ok("宽真实峰不会被判成污染（最多可疑）",
@@ -349,7 +368,146 @@ ok("间歇渗出型没被防误报闸门压掉", r13["verdict"] == "suspect",
 
 print()
 print("=" * 78)
-print("9. 内置自检（会被打包版 --selftest 调用）")
+print("9. 梯度跟随型污染（泰哥指出的第四类）")
+print("=" * 78)
+
+# 🚨 这一类是原模型完全漏掉的，2026-12-24 泰哥指出后才加。
+# -----------------------------------------------------
+# 泰哥的原话：「污染峰还有可能强度是不固定的，因为梯度一直在变」。
+#
+# 空白样实测 102.1280（基峰 3e9，库对 TEA 三乙胺）：
+#     med 2.5%  above10 24%  detect 100%  w10% 22.9%
+#     剖面 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░▒▒▒▓▓▓███████▓█░░░░░
+#
+# 全是「低」和「宽」，没有一个指标说「高」——
+# 因为梯度洗脱时有机相比例一直在升，污染物的洗出速率和
+# 离子化效率都跟着变，信号贴地铺满全程、中段鼓起一个宽包。
+#
+# ⚠️ 造数据要照这个形状：3% 底噪铺满全程 + 中段一个宽鼓包。
+def mk_gradient_bleed(n=100, base=0.03, hump_start=40, hump_end=78,
+                      hump_peak=1.0):
+    """贴地铺满全程 + 中段一个宽鼓包（梯度跟随型的典型剖面）。"""
+    pts = []
+    for i in range(n):
+        if hump_start <= i <= hump_end:
+            # 正弦形的鼓包：中间最高，两端平滑降到基线
+            x = (i - hump_start) / max(1, hump_end - hump_start)
+            v = base + (hump_peak - base) * (np.sin(np.pi * x) ** 0.7)
+        else:
+            v = base
+        pts.append((i * 0.1, v))
+    return mk_eic(pts, rt_at_max=pts[int((hump_start + hump_end) / 2)][0])
+
+
+e_grad = mk_gradient_bleed()
+sh_g = P.eic_shape(e_grad)
+ok("梯度鼓包的 med_ratio 确实很低（正是原模型看不到它的原因）",
+   sh_g["med_ratio"] < 0.10, f"med = {sh_g['med_ratio']*100:.1f}%")
+ok("但几乎每张扫描都能测到",
+   sh_g["detect_rate"] >= 0.99, f"命中率 = {sh_g['detect_rate']*100:.0f}%")
+ok("而且 10% 峰顶以上连成一片（这就是「鼓包」）",
+   sh_g["w10_frac"] >= 0.20, f"w10% = {sh_g['w10_frac']*100:.0f}%")
+
+r14 = P.judge(e_grad, hits=[{"name": "Triethylamine"}])
+check("梯度跟随型 + 库命中 → 污染", r14["verdict"], "pollute")
+
+r15 = P.judge(e_grad, hits=[])
+# ⚠️ 无库命中只判可疑：说不出它是什么，就不该替用户下结论。
+check("梯度跟随型但库里没有 → 可疑，不判死", r15["verdict"], "suspect")
+ok("结论里说明了「跟着梯度爬成宽包」这件事",
+   any("梯度" in x for x in r15["reasons"]),
+   r15["reasons"][0][:50])
+ok("而且给了可操作的下一步（查空白）",
+   any("空白" in x for x in r15["reasons"]),
+   [x for x in r15["reasons"] if "空白" in x][0][:50])
+
+# ⚠️ 反向：只有「低 + 宽」还不够，必须是真的从头发到尾。
+#    如果鼓包只占中间一小段、两头彻底没信号，那是真实峰（虽然宽）。
+e_narrow_hump = mk_gradient_bleed(base=0.0, hump_start=42, hump_end=58)
+r16 = P.judge(e_narrow_hump, hits=[{"name": "x"}])
+ok("中段宽但两头真的没信号 → 不判污染（那是真实峰）",
+   r16["verdict"] != "pollute", f"{r16['verdict']} / {r16['score']} 分")
+
+
+print()
+print("=" * 78)
+print("10. 极宽信号（宽到物理上不可能是单个峰）")
+print("=" * 78)
+
+# 🚨 峰宽的分辨力有限，只能取极端值（2026-12-24 扩大采样后修正）
+# ------------------------------------------------------
+# 采样 40 个峰时以为「QC 真峰 w50% 最大 9.8%」，扩到 120 个后
+# QC 里出现了 506.2788（34.8%）、208.1811（17.3%）——
+# 真实样品里的宽峰一样能很宽，所以宽度**不是**污染的充分条件。
+#
+# 但 w50% ≥ 40% 且贯穿全程这一档例外：
+#     空白 3 个（130.1590 DIPEA 86.9%、131.1623 86.9%、102.0917 46.7%）
+#     QC   **0 个** → 零误伤
+def mk_very_wide(n=100, plateau=0.55, base=0.02):
+    """半高宽覆盖大半条梯度（130.1590 DIPEA 那种：86.9%）。
+
+    形状要照实测来：不是圆滑的鼓包，而是**一大片都维持在峰顶强度附近**，
+    只在两端快速起落 —— 这种「矩形化」的剖面正是背景随梯度连续洗出、
+    中间有机相比例合适时离子化效率稳定造成的。
+    """
+    pts = []
+    edge = (1 - plateau) / 2
+    for i in range(n):
+        x = i / (n - 1)
+        if edge <= x <= 1 - edge:
+            v = 1.0                     # 平台：整段都在峰顶
+        elif x < edge:
+            v = max(base, 1.0 - (edge - x) / edge)
+        else:
+            v = max(base, 1.0 - (x - (1 - edge)) / edge)
+        pts.append((i * 0.1, v))
+    return mk_eic(pts, rt_at_max=pts[n // 2][0])
+
+
+e_vw = mk_very_wide()
+sh_vw = P.eic_shape(e_vw)
+ok("极宽信号的半高宽确实 ≥40%",
+   sh_vw["w50_frac"] >= 0.40, f"w50% = {sh_vw['w50_frac']*100:.0f}%")
+
+r17 = P.judge(e_vw, hits=[{"name": "DIPEA"}])
+check("极宽 + 库命中 → 污染", r17["verdict"], "pollute")
+
+r18 = P.judge(e_vw, hits=[])
+check("极宽但库里没有 → 可疑（不越权下结论）", r18["verdict"], "suspect")
+
+# ⚠️ 关键反向对照：柱效差导致的宽真实峰，两侧会落回基线 ——
+#    「宽」但 detect_rate 不满，不能因为宽就判污染。
+#
+# 🚨 造数据必须带检测限（2026-12-24 修正）
+# ------------------------------------
+# 第一版直接用高斯函数，结果 detect_rate 是 100% —— 因为高斯数学上
+# 永远达不到 0，每一张扫描都「有信号」。这不是真实数据的样子。
+#
+# 真实提取 EIC 时，尾部离子数低于检测限就是 **0**（压根没提取到峰）。
+# 实测 QC 里最宽的真实峰 506.2788：w50% 34.8%，但 detect_rate 只有 79%。
+# 这个 79% 不是噪声，它就是「峰两侧真的没信号」的物理事实 ——
+# 也正是它把「宽真实峰」和「宽背景包」区分开：
+#     真实峰  中间宽，两头真的没有       detect < 100%
+#     背景包  整条梯度都测得到东西       detect ≈ 100%
+e_wide_poor_col = []
+for i in range(100):
+    x = i / 99.0
+    v = np.exp(-((x - 0.5) ** 2) / (2 * 0.12 ** 2))
+    if v < 0.02:                    # 低于检测限 → 提取不到，就是 0
+        v = 0.0
+    e_wide_poor_col.append((i * 0.1, float(v)))
+e_wpc = mk_eic(e_wide_poor_col, rt_at_max=5.0)
+sh_wpc = P.eic_shape(e_wpc)
+r19 = P.judge(e_wpc, hits=[{"name": "a real metabolite"}])
+ok("柱效差的宽真实峰（两头回基线）不判污染",
+   r19["verdict"] != "pollute",
+   f"w50%={sh_wpc['w50_frac']*100:.0f}% det={sh_wpc['detect_rate']*100:.0f}% "
+   f"→ {r19['verdict']}")
+
+
+print()
+print("=" * 78)
+print("11. 内置自检（会被打包版 --selftest 调用）")
 print("=" * 78)
 
 try:
