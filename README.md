@@ -436,13 +436,24 @@ python app.py               # 从源码跑界面
 
 ```bash
 python test_core.py         # 94 项：分子式解析、质量计算、化学规则
-python test_solve.py        # 68 项：完整推断流程
+python test_solve.py        # 68 项：完整推断流程（缺 testdata 时只跑 51 项）
 python test_compound.py     # 129 项：化合物库查询
 python test_ms2.py          # 28 项：二级谱匹配
 python test_convert_ui.py   # 29 项：.raw 转换链路与界面状态
 ```
 
-共 348 项。前四项在任何环境都能跑；`test_convert_ui.py` 需要一份真实的 Thermo `.raw`（**`testdata/` 不在仓库里** —— 原始质谱数据体积大、含实验数据，见 `.gitignore`）。缺文件时它会整组跳过 29 项（5 组测试函数）并说明怎么补，不会崩。
+**这 348 项是按「有 `testdata/`」算的，clone 下来直接跑会少 46 项** —— 因为原始质谱数据不进仓库（体积大、含实验数据，见 `.gitignore`）：
+
+| 缺数据时 | 项数变化 | 原因 |
+|---|---|---|
+| `test_solve.py` | 68 → **51** | 两整块要读真实 mzXML 的用例整块跳过 |
+| `test_convert_ui.py` | 29 → **0** | 5 组全要真实 `.raw`，整组跳过 |
+
+`test_core.py` / `test_compound.py` / `test_ms2.py` 三项在任何环境都是满的（94 + 129 + 28 = 251 项），不需要任何外部数据。
+
+想跑满 348 项：把 `QC-1_POS.mzXML` 和 `Blk_01_POS.raw` 放进 `testdata/`。跳过的测试会自己打印缺哪个文件、怎么补，不会崩，也不会假装通过。
+
+（干净 clone 直接跑，一共 302 项：94 + 51 + 129 + 28。）
 
 打好包：
 
