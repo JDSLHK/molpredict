@@ -54,10 +54,19 @@ verify/
   _verify_*.py          真实数据验证脚本（见下）
   _probe_*.py           单点拆解工具
   _shot_*.py            离屏渲染截图
+  spectra_extract_eic.py  从主项目 spectra.py 抽出的 EIC 提取函数
 ```
 
-⚠️ `builds/` 和 `data/*.gz` 不进 git（在 .gitignore 里），
-但本地保留着 —— 想跑旧版本看效果直接解压即可，不用重新构建。
+⚠️ `builds/` 不进 git（167 MB，在 .gitignore 里），但本地保留着 ——
+想跑旧版本看效果直接解压即可，不用重新构建。
+`data/contaminants.json.gz` 只有 21 KB，进库了，clone 下来就能用。
+
+⚠️ `verify/` 里的脚本是**当时**的状态，其中三个会 import 主项目里
+已被删掉的东西（`_probe_html.py` / `_verify_bold.py` 调
+`app._render_pollution`，`_probe_tol.py` 调 `spectra.extract_eic`），
+拿到这里只为留证据，不能直接跑。要复现得先把
+`code/` 里的模块放回主项目、把 `spectra_extract_eic.py` 贴回
+`spectra.py` 尾部。这也是为什么它们该跟着代码走、而不是留在主项目根目录。
 
 ---
 
