@@ -1000,36 +1000,378 @@ def verdict_label(verdict: str) -> str:
     return VERDICT_TEXT.get(verdict, verdict)
 
 
+# ── 空白比对：同一个 m/z，样品里有、空白里有没有（2026-12-25）──────
+#
+# 🚨 为什么不是「样品 EIC 减去空白 EIC」（这是我一开始的方案，实测推翻了）
+# ------------------------------------------------------------------
+# 最直觉的做法是逐点相减：扣掉空白，剩下的就是样品的真实信号。
+# 但拿到真实数据一验，这个做法在 LC-MS 里**根本不成立**：
+#
+#   ① 色谱条件往往不同
+#      拿手头的两份真实数据（QC-1_POS 12.00 min / Blk_01_POS 9.50 min）：
+#      同一 m/z 的峰顶在样品里 2.85 min（归一化 0.237），
+#      在空白里 7.97 min（归一化 0.839）—— 差了 58.8% 的梯度。
+#      按归一化位置对齐也救不回来，因为 TIC 轮廓本身就不一样：
+#      样品 TIC 最高点在 0.44，空白最高点在 0.84。
+#      条件不同的两份数据逐点相减，等于把背景扣到了错误的时间位置上，
+#      结果不是「更干净」，而是「凭空造出一条谁也没见过的曲线」。
+#
+#   ② 相减会抹掉「本来就该有」的差异
+#      背景污染的特点是「每张扫描都有」，但只要样品和空白的离子化效率
+#      有一点点差别（基质效应、喷雾稳定性），相减后就会在正负之间反复
+#      穿越，被截断成 0 —— 一个真实存在的系统背景被判成「干净」。
+#      实测 149.0233（邻苯二甲酸酐）就是这样：空白两端 5.9e6，样品只有
+#      9.3e4，无脑相减后样品全归零，等于宣布这个污染不存在。
+#
+# 🚨 所以改成「比状态」，而不是「比数值」
+# ----------------------------------
+# 背景污染的定义决定了正确的问法：
+#   污染 = 不依赖样品就存在的东西
+# 那么最直接的证据就是 —— **在没有样品的空白里，这个信号是否也在**。
+#
+# 于是对同一个 m/z，分别在样品和空白上跑同一套判据（judge），
+# 得到两个「是否贯穿全程」的结论，再比较这两个结论：
+#
+#   样品贯穿 + 空白贯穿   → 确认：不依赖样品就存在，是系统背景
+#   样品贯穿 + 空白不贯穿 → 推翻：背景会出现在空白里，它没有；
+#                          这个信号只在有样品时贯穿，更可能是样品带来的
+#                          （高丰度代谢物 + 基质抑制造成的平坦基线、
+#                            或基质里持续流出的东西）
+#   样品不贯穿 + 空白贯穿 → 排除：背景确实在，但没污染到这个 m/z
+#   两边都不贯穿          → 无信息：空白帮不上忙，退回形状判据
+#
+# 这个做法不需要两份数据梯度一致、不需要插值、不需要对齐，
+# 只依赖「贯穿全程」这个结论本身 —— 而它已经在 _FULL_RT_* 里标定过了。
+#
+# ⚠️ 两种证据的强度不同，界面必须说清楚
+# ----------------------------------
+#   有空白   → 「查过空白了」：这是**实测对比**，可以下结论
+#   没空白   → 「从形状推断」：这是**间接推断**，只能算警示
+# 把它们混成一种说法，用户就分不清哪句是测出来的、哪句是猜的。
+
+# 空白比对的四种状态
+BLANK_STATE_TEXT = {
+    "confirm": "空白里也有",
+    "overturn": "空白里没有",
+    "irrelevant": "空白里有、样品里没有",
+    "no_info": "空白比对没有给出信息",
+    "incomparable": "两份数据的色谱条件不一样",
+}
+
+# ── 可比性判定：这两份数据能不能放在一起比（2026-12-25）──────────────
+#
+# 🚨 为什么必须有这一道闸门（这是整条空白比对功能的安全底线）
+# -------------------------------------------------------
+# 空白比对能给出「确认为背景」这种高置信度的结论 —— 但那**只在
+# 样品和空白是同一套方法、同一批采集**时才成立。
+# 拿错批次的空白来比，结论一定是错的，而且从界面上完全看不出来：
+# 卡片照样写得像模像样，用户会照着它去改数据。
+# 这比不做比对糟糕得多 —— 不做比对只是「不知道」，
+# 错误比对是「自信地知道一个错的东西」。
+#
+# 实测证据（2026-12-25 拿手头两份历史数据验的）：
+#   样品 QC-1_POS   梯度 12.00 min，980 张扫描，81.7 张/min
+#   空白 Blk_01_POS 梯度  9.49 min，842 张扫描，88.7 张/min
+# 同一 m/z 的峰顶位置差 58.8% 的梯度：
+#   102.1280  样品 2.85 min（归一化 0.24）  空白 7.97 min（0.84）
+#   118.0863  样品 4.07 min（归一化 0.34）  空白 8.67 min（0.91）
+# 这两份数据不是同一套方法，逐点对比没有意义 —— 而这道闸门
+# 正好能把它们挡下来（正是它存在的理由）。
+#
+# ⚠️ 判据只用地在数据里真能量到的量：梯度长度、扫描速率。
+#    不去猜「批次」「日期」那些文件里没有、也无法可靠推断的东西。
+#    宁可多提醒一句让人自己确认，也不要假装能自动判批次。
+_COMPAT_SPAN_TOL = 0.10      # 梯度长度差 >10% 视为不同方法
+_COMPAT_RATE_TOL = 0.25      # 扫描速率差 >25% 视为不同采集参数
+
+
+def check_comparable(sample_eic: dict, blank_eic: dict) -> dict:
+    """判断样品和空白的色谱条件是否可比。
+
+    Returns:
+        {
+          "ok": bool,
+          "reasons": [不一致的地方...],
+          "sample_span": ..., "blank_span": ...,
+          "span_diff": 相对差,
+        }
+
+    ⚠️ 措辞用「看起来不是同一套色谱条件」而不是「一定不是」（2026-12-25）
+    ----------------------------------------------------------------
+    文件被截断、末尾几张 MS1 没写进去，也会让梯度长度看起来更短。
+    那种情况下方法其实一样，报「一定不同」就是冤枉。
+    但方向必须是保守的：**宁可多提醒一次，也不要放过一次错配**。
+    所以不一致就当不一致处理，让用户自己确认一眼 ——
+    比起「自信地给出错误结论」，多问一句的代价可以忽略。
+    """
+    s_span = float(sample_eic.get("rt_span") or 0.0)
+    b_span = float(blank_eic.get("rt_span") or 0.0)
+    s_n = int(sample_eic.get("n_scans") or 0)
+    b_n = int(blank_eic.get("n_scans") or 0)
+
+    reasons = []
+    span_diff = 0.0
+    if s_span > 0 and b_span > 0:
+        span_diff = abs(s_span - b_span) / max(s_span, b_span)
+        if span_diff > _COMPAT_SPAN_TOL:
+            reasons.append(
+                f"梯度长度不同：样品 {s_span:.2f} min，空白 {b_span:.2f} min"
+                f"（差 {span_diff*100:.0f}%）")
+
+    if s_span > 0 and b_span > 0 and s_n > 0 and b_n > 0:
+        s_rate = s_n / s_span
+        b_rate = b_n / b_span
+        if max(s_rate, b_rate) > 0:
+            rate_diff = abs(s_rate - b_rate) / max(s_rate, b_rate)
+            if rate_diff > _COMPAT_RATE_TOL:
+                reasons.append(
+                    f"扫描速率不同：样品 {s_rate:.0f} 张/min，"
+                    f"空白 {b_rate:.0f} 张/min（差 {rate_diff*100:.0f}%）")
+
+    return {
+        "ok": not reasons,
+        "reasons": reasons,
+        "sample_span": round(s_span, 3),
+        "blank_span": round(b_span, 3),
+        "span_diff": round(span_diff, 4),
+    }
+
+
+def compare_blank(sample_eic: dict, blank_eic: dict,
+                  sample_res: dict, blank_res: dict) -> dict:
+    """比较同一个 m/z 在样品与空白里的「贯穿」状态。
+
+    Args:
+        sample_eic: 样品在这个 m/z 的 EIC（spectra.extract_eic 的结果）
+        blank_eic:  空白在同一 m/z 的 EIC
+        sample_res: 对样品 EIC 跑 judge() 的结果
+        blank_res:  对空白 EIC 跑 judge() 的结果
+
+    Returns:
+        {
+          "state": "confirm" | "overturn" | "irrelevant" | "no_info",
+          "sample_full_rt": bool,
+          "blank_full_rt": bool,
+          "sample_level": 样品两端强度,
+          "blank_level":  空白两端强度,
+          "blank_imax":   空白里的最大强度,
+          "blank_detect": 空白里的检出率,
+          "note": 一句给界面用的说明（可为空）,
+        }
+
+    ⚠️ 不做任何数值相减，理由见上面那段长注释。
+    """
+    ss = sample_res.get("shape") or {}
+    bs = blank_res.get("shape") or {}
+
+    # ── 第 0 道闸门：两份数据可比吗（2026-12-25）──────────────────
+    # 🚨 必须排在最前面，比「有没有信号」还优先
+    # --------------------------------------
+    # 如果色谱条件不同，后面所有的「有/没有」都不作数 —— 那不是
+    # 背景的有无，而是两套方法之间本来就该有的差别。
+    # 这时候硬给一个 confirm / overturn，等于用一个不该问的问题的
+    # 答案去覆盖一个该问的问题。所以先验可比性，不可比就什么都不说。
+    compat = check_comparable(sample_eic, blank_eic)
+    if not compat["ok"]:
+        return {
+            "state": "incomparable",
+            "sample_full_rt": bool(sample_res.get("full_rt")),
+            "blank_full_rt": bool(blank_res.get("full_rt")),
+            "sample_level": float(ss.get("edge_level") or 0.0),
+            "blank_level": float(bs.get("edge_level") or 0.0),
+            "blank_imax": float(bs.get("imax") or 0.0),
+            "blank_detect": float(bs.get("detect_rate") or 0.0),
+            "compat": compat,
+            "note": "；".join(compat["reasons"]),
+        }
+
+    # 空白里完全没有这个 m/z 的信号 —— 这不是「没有信息」，
+    # 而是一条很有力的否定证据：背景污染不可能在空白里缺席。
+    if not bs:
+        return {
+            "state": "overturn" if (ss and sample_res.get("full_rt")) else "no_info",
+            "sample_full_rt": bool(sample_res.get("full_rt")),
+            "blank_full_rt": False,
+            "sample_level": float(ss.get("edge_level") or 0.0),
+            "blank_level": 0.0,
+            "blank_imax": 0.0,
+            "blank_detect": 0.0,
+            "compat": compat,
+            "note": "空白里这个 m/z 完全没有信号。",
+        }
+
+    # 样品里没信号：空白比对于是无关的
+    if not ss:
+        return {
+            "state": "irrelevant",
+            "sample_full_rt": False,
+            "blank_full_rt": bool(blank_res.get("full_rt")),
+            "sample_level": 0.0,
+            "blank_level": float(bs.get("edge_level") or 0.0),
+            "blank_imax": float(bs.get("imax") or 0.0),
+            "blank_detect": float(bs.get("detect_rate") or 0.0),
+            "compat": compat,
+            "note": "样品里这个 m/z 没有信号。",
+        }
+
+    s_full = bool(sample_res.get("full_rt"))
+    b_full = bool(blank_res.get("full_rt"))
+
+    if s_full and b_full:
+        state = "confirm"
+    elif s_full and not b_full:
+        state = "overturn"
+    elif b_full and not s_full:
+        state = "irrelevant"
+    else:
+        state = "no_info"
+
+    return {
+        "state": state,
+        "sample_full_rt": s_full,
+        "blank_full_rt": b_full,
+        "sample_level": float(ss.get("edge_level") or 0.0),
+        "blank_level": float(bs.get("edge_level") or 0.0),
+        "blank_imax": float(bs.get("imax") or 0.0),
+        "blank_detect": float(bs.get("detect_rate") or 0.0),
+        "compat": compat,
+        "note": "",
+    }
+
+
+def blank_sentences(cmp: dict, mz: float) -> tuple[list[str], str | None]:
+    """把 compare_blank 的结果写成给人看的话。
+
+    Returns:
+        (追加到 reasons 里的句子, 可选的标题替换)
+
+    🚨 措辞的分寸（2026-12-25）
+    -------------------------
+    有空白是**实测对比**，证据等级比形状推断高得多，所以可以说得实一点。
+    但仍然不写「就是污染」—— 因为「空白里也有」只能证明这个信号不来自
+    样品，证明不了它有害、也证明不了它一定来自流动相。这种程度的确定
+    已经足够让人决定「先别拿这个 m/z 去定量」，但不够下化学结论。
+    """
+    if not cmp:
+        return [], None
+    st = cmp.get("state")
+    sl = cmp.get("sample_level", 0.0)
+    bl = cmp.get("blank_level", 0.0)
+    bi = cmp.get("blank_imax", 0.0)
+    bd = cmp.get("blank_detect", 0.0)
+
+    if st == "confirm":
+        out = [
+            f"对比过空白进样：同一个 m/z 在空白里也贯穿了整条梯度"
+            f"（{bd*100:.0f}% 的扫描测得到，两端还有 {bl:.1e} 的响应）。"
+            f"样品里是 {sl:.1e} —— 这个信号**不依赖样品就存在**。",
+            "这是实测对比的结果，不是从峰形推断的：空白里没有样品，"
+            "同一个位置照样有信号，说明它来自流动相、管路或进样系统，"
+            "不是样品成分。定量时这个 m/z 的峰面积里含有这部分背景。",
+        ]
+        return out, "⚠ 空白里也有这个信号，确认为背景"
+
+    if st == "overturn":
+        out = [
+            f"对比过空白进样：同一个 m/z 在空白里**没有**贯穿"
+            f"（两端只有 {bl:.1e}，空白里的最大信号 {bi:.1e}）。"
+            f"如果它是系统背景，空白里本该也有 —— 但它没有。",
+            "这说明这个信号只在有样品的时候才出现，来源更可能在样品一侧："
+            "高丰度成分造成的平坦基线、基质里持续流出的物质，"
+            "或者基质效应把某段基线整体抬了起来。"
+            "⚠ 但这不等于它是干净的峰 —— 它仍然不依赖色谱保留，"
+            "定量同样要小心。",
+        ]
+        return out, "? 空白里没有这个信号"
+
+    if st == "irrelevant":
+        out = [
+            f"空白里这个 m/z 确实贯穿全程（{bd*100:.0f}% 扫描、两端 {bl:.1e}），"
+            f"但样品里并不贯穿 —— 说明背景存在，只是没有污染到这个 m/z。",
+        ]
+        return out, None
+
+    if st == "no_info":
+        out = [
+            "对比过空白进样：两边都不是贯穿型信号，"
+            "空白比对帮不上忙，判定只能靠峰形。",
+        ]
+        return out, None
+
+    if st == "incomparable":
+        # 🚨 这一档宁可什么都不说，也不要给一个不该给的结论（2026-12-25）
+        # ------------------------------------------------------
+        # 实测踩到的现场：拿 12.00 min 梯度的样品去比 9.49 min 梯度的空白，
+        # 同一 m/z 的峰顶位置差 58.8% 的梯度。这种数据放一起比，
+        # 「空白里有没有」这个问题的答案完全由方法差异决定，
+        # 跟背景有没有一点关系都没有。
+        #
+        # 措辞必须做到两件事：
+        #   ① 说清为什么不能比（把具体差异列出来，用户能自己核对）
+        #   ② 不要让人以为「比对过了，结论是啥」——方向要明确是
+        #      「这次比对作废」，而不是「比对结果偏向某一边」
+        det = "；".join((cmp.get("compat") or {}).get("reasons") or [])
+        out = [
+            f"⚠ 这份空白用不上：{det}。"
+            "看起来样品和空白不是在同一套色谱条件下采集的 —— "
+            "那「空白里有没有这个信号」就答不准，因为差异可能来自方法本身，"
+            "而不是背景。",
+            "这次的空白比对**不作数**，结论仍然只按峰形判断。"
+            "请换一张同一批次、同一方法采集的空白再比。",
+        ]
+        return out, "⚠ 空白与样品条件不一致，比对未采用"
+
+    return [], None
+
+
 # ── 完整诊断：把三个证据源串起来（2026-12-24）─────────────────────────
 def diagnose(path: str, mz: float, tol_da: float = 0.0007,
              tol_ppm: float = 10.0, mode: str = "POS",
              include_peptide: bool = False,
+             blank_path: str = "",
              progress=None) -> dict:
     """对一个 m/z 做污染诊断。这是界面唯一需要调的入口。
 
-    三路证据
+    四路证据
     --------
       ① EIC 形态  —— 信号在时间上怎么分布（自己量，不依赖库）
       ② 库匹配     —— 这个 m/z 是否对应已知污染物（依赖库）
       ③ 等差系列   —— 附近是否有一串等间隔峰（聚合物污染的硬证据）
+      ④ 空白比对   —— 同一个 m/z 在没有样品的空白里是否也贯穿全程
+                      （只在调用方给了 blank_path 时才有）
 
     ①②组合出主判定（见 judge()），③ 作为加码证据：
     如果识别出 PEG/PPG 这类系列，即使形态不明显、库里没命中，
     也足以把结论往「污染」方向推 —— 因为「一串间隔 44 的峰」
     在真实样品里几乎不可能是巧合。
 
+    🚨 ④ 的证据等级高于 ①②③，因为它是实测而不是推断（2026-12-25）
+    ------------------------------------------------------------
+    ①③ 都是从「信号长什么样」倒推「它可能是背景」，任何形状判据都有反例。
+    ④ 是直接去空白里看 —— 背景污染的定义就是「不依赖样品就存在」，
+    所以空白里有/没有，是最贴近定义的那个问法。
+    有空白时，结论要以它为准；没有空白才退回形状推断。
+
+    ⚠️ ④ 不做数值相减，只比「状态」。理由见 compare_blank() 上面那段注释。
+
     Args:
-        path:      质谱文件（.raw / .mzXML / .mzML）
+        path:      样品质谱文件（.raw / .mzXML / .mzML）
         mz:        目标 m/z
         tol_da:    EIC 提取的 m/z 容差
         tol_ppm:   库匹配的 ppm 容差
         mode:      "POS" / "NEG"，决定库里查哪一半
         include_peptide: 是否把肽段类也算进库命中（默认不算）
+        blank_path: 空白进样的文件路径。空串表示没给空白，
+                    此时只做形状推断。给了但读不了也会自动退回。
 
     Returns:
         judge() 的返回值，额外加：
-          "series": 识别出的等差系列
-          "eic":    EIC 摘要（供界面画图）
+          "series":   识别出的等差系列
+          "eic":      EIC 摘要（供界面画图）
+          "blank":    空白比对结果（compare_blank 的返回，没给空白时为 None）
+          "evidence": "measured" | "inferred"
+                      measured = 结论里有空白实测支撑
+                      inferred = 只有形状推断
     """
     import contaminant
     import spectra
@@ -1095,7 +1437,193 @@ def diagnose(path: str, mz: float, tol_da: float = 0.0007,
         "tol_da": tol_da,
     }
     result["mz"] = mz
+
+    # ── ④ 空白比对（2026-12-25）────────────────────────────────────
+    # 🚨 必须放在 judge() 和系列加码**之后**
+    # -----------------------------------
+    # 因为它要覆盖前面基于形状得出的结论：如果空白里根本没有这个信号，
+    # 那么「形状像背景污染」这个推断就不成立了，得当场推翻。
+    # 放在前面的话，后面的形状分支会把结论又改回去。
+    #
+    # ⚠️ 空白读取失败绝不能连累主结果
+    # ----------------------------
+    # 用户可能选了一个损坏的文件、或者转换还没完成。那种情况下
+    # 分子式和形状诊断照样该出来，只是少一条实测证据 —— 所以这里
+    # 吞掉异常并把状态记下来，让界面能如实说「空白没读成」，
+    # 而不是假装比对过了。
+    result["blank"] = None
+    result["evidence"] = "inferred"
+    if blank_path:
+        if progress:
+            progress(None, "正在对比空白进样…")
+        try:
+            blank_eic = spectra.extract_eic(blank_path, mz, tol_da=tol_da)
+            blank_res = judge(blank_eic, hits=[])
+            cmp = compare_blank(eic, blank_eic, result, blank_res)
+            cmp["path"] = blank_path
+            cmp["imax"] = round(float(blank_eic.get("int_max") or 0.0), 1)
+            cmp["rt_span"] = round(float(blank_eic.get("rt_span") or 0.0), 3)
+            result["blank"] = cmp
+
+            # 用实测对比改写结论
+            _apply_blank_verdict(result, cmp)
+
+            extra, new_title = blank_sentences(cmp, mz)
+            if extra:
+                # 实测证据排在最前面 —— 用户该先看到「查过空白了」，
+                # 再看到「形状上像什么」。
+                #
+                # ⚠️ 但 incomparable 那条不能放最前（2026-12-25）
+                # ---------------------------------------
+                # 它说的是「这次比对作废」，不是一条证据。放在最前面
+                # 会让用户第一眼读到一段「用不上」，而真正有用的
+                # 峰形判定被挤到后面。所以它挂在末尾，作为附注。
+                if cmp.get("state") == "incomparable":
+                    result["reasons"] = list(result.get("reasons") or []) + extra
+                    result["blank_incomparable"] = True
+                else:
+                    result["reasons"] = extra + list(result.get("reasons") or [])
+            if new_title and cmp.get("state") != "incomparable":
+                result["blank_title"] = new_title
+            # 只有真的给出信息的比对才算实测证据。
+            # incomparable 明确是「作废」，不能算 —— 否则界面会把
+            # 一次失败的比对标成「已查过空白」，正好反了。
+            if cmp.get("state") in ("confirm", "overturn"):
+                result["evidence"] = "measured"
+
+            # 🚨 清理和实测结论冲突的句子（2026-12-25 真实数据跑出来的）
+            # ------------------------------------------------------
+            # 实测 114.0662 时卡片上出现了这样的六条：
+            #   1. 对比过空白进样：空白里**没有**贯穿……
+            #   2. 说明这个信号只在有样品时出现，来源更可能在样品一侧……
+            #   3. 这个信号贯穿了整条梯度：98% 的扫描……
+            #   4. ……更可能是流动相、管路或进样溶剂带来的背景  ← 和第 2 条打架
+            #   5. ⚠ 注意：背景和真峰可能叠在同一个 m/z 上
+            #   6. 建议查一张空白进样：如果空白里也有……            ← 已经查过了
+            #
+            # 第 4 条和第 6 条是形状推断留下的，在有实测之后就不成立了：
+            #   · 空白已经证明不是系统背景，还说「更可能是流动相带来的」是错的
+            #   · 空白已经查过，还建议「查一张空白」是没读懂自己刚做的事
+            # 用户读到自相矛盾的卡片，会认为软件在两套逻辑之间摇摆，
+            # 从此不再信任任何一条结论。宁可少说，也不能自相矛盾。
+            result["reasons"] = _reconcile_with_blank(
+                result.get("reasons") or [], cmp, len(extra))
+        except Exception as exc:
+            result["blank"] = {"state": "error", "error": str(exc)[:200]}
+            result["evidence"] = "inferred"
+
     return result
+
+
+# 空白比对之后必须清掉的句子（已经查过空白，这些建议失效了）
+_BLANK_DONE_PATTERNS = (
+    "建议查一张空白进样",
+    "建议直接看空白进样",
+    "查一张空白进样",
+    "查一张空白是最快",
+    "最直接的办法还是比对空白进样",
+)
+
+# 空白推翻「系统背景」这个推断时，这些说法不再成立
+_BLANK_OVERTURN_PATTERNS = (
+    "更可能是流动相、管路或进样溶剂带来的背景",
+    "更可能是流动相、管路或进样溶剂",
+)
+
+
+def _reconcile_with_blank(reasons: list[str], cmp: dict,
+                          n_lead: int) -> list[str]:
+    """删掉/改写和空白实测结论冲突的句子。
+
+    Args:
+        reasons: 完整理由列表（前 n_lead 条是实测比对生成的，不动）
+        cmp:     compare_blank 的结果
+        n_lead:  开头实测句的条数
+
+    ⚠️ 只动形状推断那部分（n_lead 之后），实测句是刚算出来的，不动。
+
+    🚨 改写的原则：不是「换个说法再说一遍」，而是**不说了**（2026-12-25）
+    ---------------------------------------------------------------
+    第一版把「更可能是流动相、管路或进样溶剂带来的背景」改写成
+    「它并不是系统背景，空白里没有它……」—— 结果和第 2 条实测句
+    说的是同一件事，两句并排读像复读。
+    实测句已经把「空白里没有 → 来源在样品一侧」说透了，
+    形状那条只剩「它不依赖保留、定量要当心」这个增量信息。
+    """
+    st = cmp.get("state")
+    if st not in ("confirm", "overturn", "irrelevant", "incomparable"):
+        return reasons          # 没真正比对过，不要动原有措辞
+
+    # 🚨 条件不可比时，「建议查空白」要保留但换个说法（2026-12-25）
+    # --------------------------------------------------------
+    # 实测 102.1280 时卡片上出现了：
+    #   2. 这类污染无法靠「峰形」排除，建议直接看空白进样有没有同一个峰。
+    #   4. 这次的空白比对**不作数**，请换一张同一方法的空白再比。
+    # 第 2 条说「去看空白」，第 4 条说「这次空白不作数」——
+    # 读起来像软件在第一句让人去看、第二句又说看了没用。
+    #
+    # 其实两句话都对，只是第 2 条该说清「要看的是**对的那张**空白」。
+    # 所以 incomparable 时把「建议查空白」换成更准确的版本，
+    # 而不是删掉 —— 这条建议本身是对的，用户确实该去查。
+    if st == "incomparable":
+        out = list(reasons)
+        for i, t in enumerate(out):
+            if any(p in t for p in _BLANK_DONE_PATTERNS):
+                out[i] = ("建议查一张**同一批次、同一方法**采集的空白："
+                          "如果那张空白的同一位置也有这个信号，就能确认是背景。")
+        return out
+
+    out = list(reasons[:n_lead])
+    for t in reasons[n_lead:]:
+        # ① 已经查过空白了，所有「建议查空白」都不该再出现
+        if any(p in t for p in _BLANK_DONE_PATTERNS):
+            continue
+        # ② 空白推翻「系统背景」这个推断 → 整句删掉。
+        #    实测句已经说了「来源更可能在样品一侧」，这里再解释一遍是重复。
+        #    「不依赖保留、定量要当心」这层意思，实测句末尾也带了。
+        if st == "overturn" and any(p in t for p in _BLANK_OVERTURN_PATTERNS):
+            continue
+        out.append(t)
+    return out
+
+
+def _apply_blank_verdict(result: dict, cmp: dict) -> None:
+    """按空白比对的结果改写 judge() 给出的判定。
+
+    🚨 只改「确认」和「推翻」两种，其余不动（2026-12-25）
+    ---------------------------------------------------
+    no_info / irrelevant 这两种状态没有提供关于这个 m/z 的否定或肯定证据，
+    这时候沿用形状判据是对的 —— 硬要改反而把好好的推断弄坏了。
+
+    确认（空白里也有）
+        这是最强的证据：没有样品的时候信号照样贯穿全程。直接判 pollute。
+        原来可能是 suspect（库里没命中），现在有了实测就够格了。
+    推翻（空白里没有）
+        背景污染不可能在空白里缺席。所以「形状像背景污染」这个推断
+        在这个 m/z 上不成立，降到 suspect，并说明为什么。
+
+        ⚠️ 但不降到 pass：它仍然不依赖色谱保留，定量照样受影响。
+        从「污染」变成「说不清但可疑」，是诚实的降级；
+        从「污染」变成「干净」，就过度解读了空白的作用。
+    """
+    st = cmp.get("state")
+    if st == "confirm":
+        result["verdict"] = "pollute"
+        result["confidence"] = "high"
+        result["blank_confirmed"] = True
+        result["blank_overturned"] = False
+    elif st == "overturn":
+        if result.get("verdict") == "pollute":
+            result["verdict"] = "suspect"
+        result["confidence"] = "medium"
+        result["blank_overturned"] = True
+        result["blank_confirmed"] = False
+    else:
+        # incomparable 也走这里 —— 条件不同就一个结论都不改。
+        # 用两套不同色谱条件的数据去「确认」或「推翻」一件事，
+        # 得到的是方法差异，不是背景的有无。
+        result["blank_confirmed"] = False
+        result["blank_overturned"] = False
 
 
 # 常见重复单元的中文说法（界面上写「PEG 系列」比写
@@ -1259,9 +1787,150 @@ def _selftest() -> str:
             "门槛被改回高位了？这正是 2026-12-24 降门槛要抓的那一档"
             f"（得到 {r6['verdict']}，full_rt={r6.get('full_rt')}）")
 
+    # 🚨 空白比对：四种状态，必须每一种都验到（2026-12-25）
+    # --------------------------------------------------
+    # 这一组的危险在于**方向**：confirm 和 overturn 会直接改写 verdict，
+    # 一旦把两者接反，软件会把「空白里也有的系统背景」说成「干净的」，
+    # 同时把真正干净的信号判成污染 —— 两个方向的错都很严重，而且
+    # 界面上看起来都像是正常工作（都会显示一段解释文字）。
+    # 所以自检必须把四种状态都跑一遍，并检查判定有没有按预期改。
+    s_full_pts = list(full_pts)              # 样品：贯穿全程
+    b_full_pts = list(full_pts)              # 空白：也贯穿 → confirm
+    b_clean_pts = list(noisy_pts)            # 空白：只有噪底 → overturn
+
+    r_s = judge(make_eic(s_full_pts), hits=[])
+    r_bf = judge(make_eic(b_full_pts), hits=[])
+    r_bc = judge(make_eic(b_clean_pts), hits=[])
+
+    cmp_confirm = compare_blank(make_eic(s_full_pts), make_eic(b_full_pts),
+                                r_s, r_bf)
+    if cmp_confirm["state"] != "confirm":
+        raise RuntimeError(
+            "样品和空白都贯穿全程，却没判成 confirm —— "
+            f"得到 {cmp_confirm['state']}。方向接反了？")
+
+    cmp_overturn = compare_blank(make_eic(s_full_pts), make_eic(b_clean_pts),
+                                 r_s, r_bc)
+    if cmp_overturn["state"] != "overturn":
+        raise RuntimeError(
+            "样品贯穿、空白只有噪底，却没判成 overturn —— "
+            f"得到 {cmp_overturn['state']}。方向接反了？")
+
+    # overturn 必须能把 pollute 降下来，但不能降到 pass
+    _fake = {"verdict": "pollute", "confidence": "high"}
+    _apply_blank_verdict(_fake, cmp_overturn)
+    if _fake["verdict"] != "suspect":
+        raise RuntimeError(
+            "空白里没有这个信号时，判定没有从 pollute 降到 suspect —— "
+            f"得到 {_fake['verdict']}。降成 pass 属于过度解读空白的作用。")
+
+    # confirm 必须能把 suspect 提上来
+    _fake2 = {"verdict": "suspect", "confidence": "medium"}
+    _apply_blank_verdict(_fake2, cmp_confirm)
+    if _fake2["verdict"] != "pollute":
+        raise RuntimeError(
+            "空白里也有这个信号时，判定没有从 suspect 提到 pollute —— "
+            f"得到 {_fake2['verdict']}。实测证据没被采信。")
+
+    # 样品不贯穿、空白贯穿 → irrelevant，且不能改动判定
+    r_s2 = judge(make_eic(noisy_pts), hits=[])
+    r_b2 = judge(make_eic(full_pts), hits=[])
+    cmp_irr = compare_blank(make_eic(noisy_pts), make_eic(full_pts), r_s2, r_b2)
+    if cmp_irr["state"] != "irrelevant":
+        raise RuntimeError(
+            "空白贯穿但样品不贯穿，应该判 irrelevant —— "
+            f"得到 {cmp_irr['state']}")
+
+    # 空白里完全没信号 → overturn（这是很强的否定证据，不是「没信息」）
+    _empty = {"points": [], "n_scans": 0, "n_hit": 0, "rt_min": 0.0,
+              "rt_max": 0.0, "rt_span": 0.0, "rt_first": 0.0, "rt_last": 0.0,
+              "int_max": 0.0, "rt_at_max": 0.0}
+    cmp_empty = compare_blank(make_eic(s_full_pts), _empty,
+                              r_s, judge(_empty, hits=[]))
+    if cmp_empty["state"] != "overturn":
+        raise RuntimeError(
+            "空白里这个 m/z 完全没信号时，应该判 overturn（背景不可能缺席）—— "
+            f"得到 {cmp_empty['state']}")
+
+    # 措辞检查：四种状态都必须有话说，且不能说成「就是污染」
+    for _st, _c in (("confirm", cmp_confirm), ("overturn", cmp_overturn),
+                    ("irrelevant", cmp_irr), ("no_info",
+                                              {"state": "no_info",
+                                               "sample_level": 1e6,
+                                               "blank_level": 1e6,
+                                               "blank_imax": 1e7,
+                                               "blank_detect": 0.5})):
+        _sents, _ = blank_sentences(_c, 100.0)
+        if not _sents:
+            raise RuntimeError(f"空白比对状态 {_st} 没有生成任何说明文字")
+        for _t in _sents:
+            if "就是污染" in _t or "一定是污染" in _t:
+                raise RuntimeError(
+                    f"空白比对的措辞过强（{_st}）：{_t}")
+
+    # 🔒 可比性闸门：这条是整条空白比对的安全底线（2026-12-25）
+    # ------------------------------------------------------
+    # 实测踩过：手头两份历史数据梯度差 26%（12.00 vs 9.49 min），
+    # 同一 m/z 峰顶位置差 58.8% 的梯度。如果拿去比对，会得出
+    # 「空白里没有 → 推翻」这种**看起来很确定、其实是方法差异**的结论。
+    #
+    # ⚠️ 所以这条断言守的是一件很具体的事：
+    #    条件不同的两份数据，必须判成 incomparable，且不许改判定。
+    #
+    # ⚠️ 这里不能用 _selftest 里那个 make_eic —— 它把 rt_span 写死成
+    #    10.0，正好把要比的「梯度长度」这个量抹平了，测不出闸门
+    #    到底有没有在起作用。所以自己造带真 span 的 EIC。
+    def _eic_span(span_min: float, n: int = 100, level: float = 1.5e7):
+        step = span_min / (n - 1)
+        return {
+            "points": [(i * step, level) for i in range(n)],
+            "n_scans": n,
+            "n_hit": n,
+            "rt_min": 0.0,
+            "rt_max": span_min,
+            "rt_span": span_min,
+            "rt_first": 0.0,
+            "rt_last": span_min,
+            "int_max": level,
+            "rt_at_max": span_min / 2,
+        }
+
+    _e_12 = _eic_span(12.0)
+    _e_9 = _eic_span(9.5)
+    _compat = check_comparable(_e_12, _e_9)
+    if _compat["ok"]:
+        raise RuntimeError(
+            "梯度 12.0 vs 9.5 min（差 21%）被判成可比 —— "
+            f"可比性闸门失效（span_diff={_compat['span_diff']:.2%}）")
+    _cmp_inc = compare_blank(_e_12, _e_9,
+                             judge(_e_12, hits=[]), judge(_e_9, hits=[]))
+    if _cmp_inc["state"] != "incomparable":
+        raise RuntimeError(
+            f"条件不同的两份数据没判成 incomparable（得到 {_cmp_inc['state']}）")
+
+    _fake_inc = {"verdict": "suspect", "confidence": "medium"}
+    _apply_blank_verdict(_fake_inc, _cmp_inc)
+    if _fake_inc["verdict"] != "suspect" or _fake_inc["confidence"] != "medium":
+        raise RuntimeError(
+            "incomparable 状态下判定被改写了 —— "
+            f"得到 {_fake_inc['verdict']}/{_fake_inc['confidence']}。"
+            "条件不一致时不该给出任何结论。")
+    if _fake_inc.get("blank_confirmed") or _fake_inc.get("blank_overturned"):
+        raise RuntimeError("incomparable 状态下不该打上确认/推翻标记")
+
+    # 反面对照：同一条件（梯度、速率都接近）必须判成可比，
+    # 否则闸门太严，正常可用的空白全被挡掉了。
+    _compat2 = check_comparable(_e_12, _eic_span(12.0, n=101))
+    if not _compat2["ok"]:
+        raise RuntimeError(
+            "条件相同的两份数据被判成不可比 —— 闸门过严"
+            f"（{_compat2['reasons']}）")
+
     return (f"污染型 {r1['score']:.0f} 分判污染；"
             f"真实型 {r2['score']:.0f} 分判真实；"
             f"梯度跟随型 {r3['score']:.0f} 分判污染；"
             f"全RT型 {r4['score']:.0f} 分判污染；"
-            f"弱背景 8e5 也抓到（噪底型正确排除）")
+            f"弱背景 8e5 也抓到（噪底型正确排除）；"
+            f"空白比对四态都对（确认/推翻/无关/无信息）；"
+            f"条件不同的空白会被挡下")
 

@@ -723,7 +723,190 @@ ok("反向对照③：两端各有一段、中间断开 → 仍算「不依赖�
 
 print()
 print("=" * 78)
-print("12. 内置自检（会被打包版 --selftest 调用）")
+print("13. 空白比对（有 blank 时以它为准）")
+print("=" * 78)
+
+# 🚨 这一节守的是「方向」，不是「能不能跑」（2026-12-25）
+# ----------------------------------------------------
+# 空白比对的两种主要状态会**直接改写判定**：
+#     confirm  空白里也有 → 判 pollute
+#     overturn 空白里没有 → 从 pollute 降到 suspect
+# 一旦两者接反，软件会把「空白里也有的系统背景」说成干净、
+# 同时把真正干净的信号判成污染 —— 两个方向的错都很严重，
+# 而界面上看起来都像正常工作（都会显示一段像模像样的解释）。
+# 所以每种状态都要验，尤其是「降级不能降到 pass」这条边界。
+
+e_sample_full = mk_full_rt()
+e_blank_clean = e_val                      # 空白：只有噪底 + 一个真峰
+e_blank_full = mk_full_rt()                # 空白：也贯穿全程
+
+r_sf = P.judge(e_sample_full, hits=[])
+r_bc = P.judge(e_blank_clean, hits=[])
+r_bf = P.judge(e_blank_full, hits=[])
+
+# ── confirm：两边都贯穿 ─────────────────────────────────────
+cmp_c = P.compare_blank(e_sample_full, e_blank_full, r_sf, r_bf)
+check("两边都贯穿 → confirm（确认系统背景）", cmp_c["state"], "confirm")
+ok("并且记下了两边的两端强度（供界面显示）",
+   cmp_c["sample_level"] > 0 and cmp_c["blank_level"] > 0,
+   f"样品 {cmp_c['sample_level']:.1e} / 空白 {cmp_c['blank_level']:.1e}")
+
+_fake = {"verdict": "suspect", "confidence": "medium"}
+P._apply_blank_verdict(_fake, cmp_c)
+check("confirm 把 suspect 提成 pollute", _fake["verdict"], "pollute")
+check("可信度提到 high", _fake["confidence"], "high")
+ok("并打上 blank_confirmed 标记", _fake.get("blank_confirmed") is True, "")
+
+# ── overturn：样品贯穿、空白干净 ─────────────────────────────
+cmp_o = P.compare_blank(e_sample_full, e_blank_clean, r_sf, r_bc)
+check("样品贯穿、空白干净 → overturn（推翻系统背景）", cmp_o["state"],
+      "overturn")
+_fake2 = {"verdict": "pollute", "confidence": "high"}
+P._apply_blank_verdict(_fake2, cmp_o)
+check("overturn 把 pollute 降到 suspect", _fake2["verdict"], "suspect")
+# 🚨 这条是边界：降到 pass 就是过度解读空白的作用
+ok("但**不降到 pass**（它仍不依赖保留，定量照样受影响）",
+   _fake2["verdict"] != "pass", f"得到 {_fake2['verdict']}")
+ok("并打上 blank_overturned 标记",
+   _fake2.get("blank_overturned") is True, "")
+
+# ── irrelevant：空白贯穿、样品不贯穿 ──────────────────────────
+cmp_i = P.compare_blank(e_blank_clean, e_blank_full, r_bc, r_bf)
+check("空白贯穿但样品不贯穿 → irrelevant（背景没污染到这个 m/z）",
+      cmp_i["state"], "irrelevant")
+_fake3 = {"verdict": "pass", "confidence": "medium"}
+P._apply_blank_verdict(_fake3, cmp_i)
+check("irrelevant 不改判定", _fake3["verdict"], "pass")
+
+# ── no_info：两边都不贯穿 ───────────────────────────────────
+e_mid = []
+for i in range(100):
+    x = i / 99.0
+    e_mid.append((i * 0.1, float(5e4 + 3e8 * np.exp(-((x - 0.45) ** 2)
+                                                   / (2 * 0.04 ** 2)))))
+e_mid = mk_eic(e_mid, rt_at_max=4.5)
+r_mid = P.judge(e_mid, hits=[])
+cmp_n = P.compare_blank(e_mid, e_blank_clean, r_mid, r_bc)
+check("两边都不贯穿 → no_info（空白帮不上忙）", cmp_n["state"], "no_info")
+
+# ── 空白里完全没信号 → overturn（很强的否定证据）───────────────
+_e_empty = {"points": [], "n_scans": 0, "n_hit": 0, "rt_min": 0.0,
+            "rt_max": 0.0, "rt_span": 0.0, "rt_first": 0.0, "rt_last": 0.0,
+            "int_max": 0.0, "rt_at_max": 0.0}
+cmp_e = P.compare_blank(e_sample_full, _e_empty, r_sf, P.judge(_e_empty, []))
+check("空白里这个 m/z 完全没信号 → overturn（背景不可能缺席）",
+      cmp_e["state"], "overturn")
+
+# ── 措辞：四种状态都得有话说，且不能说死 ─────────────────────
+for _name, _cmp in (("confirm", cmp_c), ("overturn", cmp_o),
+                    ("irrelevant", cmp_i), ("no_info", cmp_n)):
+    _s, _t = P.blank_sentences(_cmp, 102.1280)
+    ok(f"{_name} 生成了说明文字", bool(_s), f"{len(_s)} 条")
+    ok(f"{_name} 的措辞没有说成「就是污染」",
+       all("就是污染" not in x and "一定是污染" not in x for x in _s), "")
+
+# 🚨 可比性闸门：这是整条空白比对的安全底线（2026-12-25）
+# ----------------------------------------------------
+# 真实事故（就是这一轮的现场）：手头两份历史数据
+#   样品 QC-1_POS   梯度 12.00 min
+#   空白 Blk_01_POS 梯度  9.49 min
+# 泰哥确认「不是同期跑的，是随便找的 2 个历史数据」。
+# 如果照旧比对，114.0662 会被判成「空白里没有 → 推翻系统背景」，
+# 而那个「没有」完全可能是梯度短了 2.5 min 造成的。
+# 这种结论看起来和真结论一模一样 —— 比不比对危害大得多。
+def _eic_span(span_min, n=100, level=1.5e7):
+    step = span_min / (n - 1)
+    return {
+        "points": [(i * step, level) for i in range(n)],
+        "n_scans": n, "n_hit": n, "rt_min": 0.0, "rt_max": span_min,
+        "rt_span": span_min, "rt_first": 0.0, "rt_last": span_min,
+        "int_max": level, "rt_at_max": span_min / 2,
+    }
+
+
+_e12 = _eic_span(12.0)
+_e95 = _eic_span(9.5)
+_comp = P.check_comparable(_e12, _e95)
+ok("梯度 12.0 vs 9.5 min 判成不可比",
+   not _comp["ok"], "；".join(_comp["reasons"]))
+ok("说清了差多少（不是只说一句「不一致」）",
+   any("21%" in r or "12.00" in r for r in _comp["reasons"]),
+   "；".join(_comp["reasons"]))
+
+_cmp_inc = P.compare_blank(_e12, _e95, P.judge(_e12, []), P.judge(_e95, []))
+check("不可比 → state 为 incomparable", _cmp_inc["state"], "incomparable")
+ok("并且记下了具体的差异原因",
+   bool((_cmp_inc.get("compat") or {}).get("reasons")), "")
+
+_fi = {"verdict": "suspect", "confidence": "medium"}
+P._apply_blank_verdict(_fi, _cmp_inc)
+check("incomparable 不改判定", _fi["verdict"], "suspect")
+check("incomparable 不改可信度", _fi["confidence"], "medium")
+ok("incomparable 不打确认/推翻标记",
+   not _fi.get("blank_confirmed") and not _fi.get("blank_overturned"), "")
+
+_s_inc, _t_inc = P.blank_sentences(_cmp_inc, 102.1280)
+ok("incomparable 有说明文字", bool(_s_inc), f"{len(_s_inc)} 条")
+ok("明确说了这次比对不作数",
+   any("不作数" in x or "未采用" in x for x in _s_inc + [_t_inc or ""]), "")
+ok("并给出下一步（换同批次的空白）",
+   any("同一批次" in x for x in _s_inc), "")
+
+# 反面对照：条件接近就必须判成可比，否则正常空白全被挡掉
+_comp_ok = P.check_comparable(_e12, _eic_span(12.0, n=101))
+ok("反面对照：梯度相同（只是扫描数差 1）→ 判成可比",
+   _comp_ok["ok"], "；".join(_comp_ok["reasons"]) or "无差异")
+
+# 边界：差 8% 应该还算可比（容差 10%），差 15% 不可比
+ok("边界：梯度差 8% 仍算可比",
+   P.check_comparable(_eic_span(12.0), _eic_span(11.04))["ok"], "")
+ok("边界：梯度差 15% 判不可比",
+   not P.check_comparable(_eic_span(12.0), _eic_span(10.2))["ok"], "")
+
+# 措辞冲突：incomparable 时不能说「建议直接看空白」后又说「这次不作数」
+_r_inc = ["这个峰的信号时断时续，建议直接看空白进样里有没有同一个峰。"]
+_rec_inc = P._reconcile_with_blank(_r_inc, _cmp_inc, 0)
+ok("incomparable 时把「建议查空白」换成「查同批次的空白」",
+   any("同一批次" in x for x in _rec_inc),
+   "／".join(x[:26] for x in _rec_inc))
+ok("而且没有整句删掉（这条建议本身是对的）",
+   len(_rec_inc) == len(_r_inc), f"{len(_rec_inc)} 条")
+
+# confirm 的标题要明确说「确认为背景」
+_t_c = P.blank_sentences(cmp_c, 102.1280)[1]
+ok("confirm 的标题点明「确认为背景」",
+   _t_c is not None and "确认" in _t_c, str(_t_c))
+
+# 🚨 有空白时不能再说「建议查一张空白」——已经查过了（2026-12-25）
+# ---------------------------------------------------------
+# 这是真实数据跑出来的问题：114.0662 的卡片上同时出现
+#   「对比过空白进样：空白里没有……」
+#   「建议查一张空白进样：如果空白里也有……就可以确认」
+# 用户读到会认为软件没意识到自己刚做了什么。
+_reasons_mixed = ["对比过空白进样：空白里没有贯穿。",
+                  "建议查一张空白进样：如果空白里也有就能确认。",
+                  "这个信号贯穿了整条梯度。"]
+_rec = P._reconcile_with_blank(_reasons_mixed, cmp_o, 1)
+ok("已有空白时，删掉「建议查一张空白」",
+   not any("查一张空白" in x for x in _rec),
+   "／".join(x[:20] for x in _rec))
+ok("没有连实测句一起删掉",
+   any("对比过空白进样" in x for x in _rec), "")
+
+# 🚨 overturn 时不能还说「更可能是流动相/管路带来的背景」
+_reasons_conflict = ["对比过空白进样：空白里没有。",
+                     "更可能是流动相、管路或进样溶剂带来的背景，而不是样品成分。"]
+_rec2 = P._reconcile_with_blank(_reasons_conflict, cmp_o, 1)
+ok("overturn 时删掉「更可能是流动相带来的背景」（和实测冲突）",
+   not any("流动相" in x for x in _rec2),
+   "／".join(x[:24] for x in _rec2))
+ok("但保留实测句本身",
+   any("对比过空白进样" in x for x in _rec2), "")
+
+
+print()
+print("=" * 78)
+print("14. 内置自检（会被打包版 --selftest 调用）")
 print("=" * 78)
 
 try:

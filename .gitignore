@@ -68,3 +68,7 @@ _old_dist/
 
 # 发布包（走 GitHub Releases，不进库）
 MolPredict-v*-win64.zip
+
+# 界面截图脚本与产物（本地验证用）
+_shot_*.py
+_shot_*.png
