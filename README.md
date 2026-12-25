@@ -2,7 +2,7 @@
 
 > **只填一个 m/z，剩下的交给它。** 选一份 `.raw` / `.mzXML` / `.mzML`，同位素、二级谱碎片、RDBE 全部自动算好，你直接看结论。
 
-**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.5-win64.zip`（44.6 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
+**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.5-win64.zip`（42.5 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
 
 ---
 
@@ -311,13 +311,24 @@ MolPredict 自检
 ## 开发
 
 ```bash
-python test_core.py        # 94 项：分子式解析、质量计算、化学规则
-python test_solve.py       # 47 项：完整推断流程
-python test_compound.py    # 129 项：化合物库查询
-python test_ms2.py         # 28 项：二级谱匹配
+python test_core.py         # 94 项：分子式解析、质量计算、化学规则
+python test_solve.py        # 68 项：完整推断流程
+python test_compound.py     # 129 项：化合物库查询
+python test_ms2.py          # 28 项：二级谱匹配
+python test_convert_ui.py   # 29 项：.raw 转换链路与界面状态
 ```
 
-共 298 项，全部用真实质谱数据跑过。
+共 348 项，全部用真实质谱数据跑过。
+
+打好包：
+
+```bash
+# 产物在 dist/MolPredict/，可直接双击 MolPredict.exe 验证
+pyinstaller MolPredict.spec --noconfirm
+
+# 压成发布包（用 python 不用 Compress-Archive，原因见脚本注释）
+python _pack_zip.py
+```
 
 ```
 app.py                    # 界面
@@ -328,6 +339,7 @@ ms2.py                    # 二级谱碎片匹配
 spectra.py                # 读 .raw / .mzXML / .mzML
 compound_name.py          # 分子式 → 化合物名
 MolPredict.spec           # 打包配置
+archive/                  # 已剥离功能的归档（见 archive/peak-quality/README.md）
 ```
 
 ---

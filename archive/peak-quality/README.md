@@ -53,7 +53,12 @@ builds/
 verify/
   _verify_*.py          真实数据验证脚本（见下）
   _probe_*.py           单点拆解工具
-  _shot_*.py            离屏渲染截图
+  _shot_*.py            离屏渲染截图脚本
+  screenshots/          当时渲染出来的卡片截图（27 张）
+    _shot_blank_*.png     空白比对三种状态（confirm / incomparable / overturn）
+    _shot_real_*.png      真实数据卡片（level 分支、under_peak 两种）
+    _zoom_card*.png       大字号放大，看文案有没有悬空转折
+    _shots/               四档 verdict 配色 + e2e 截图
   spectra_extract_eic.py  从主项目 spectra.py 抽出的 EIC 提取函数
 ```
 

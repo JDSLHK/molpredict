@@ -66,7 +66,7 @@ MolPredict-v*-win64.zip
 archive/peak-quality/builds/*.zip
 
 # 界面调试与验证脚本（本地用，不属于项目内容）
-# ⚠️ 归档目录里的验证脚本要进库 —— 它们是那套判据的实测依据，
+# ⚠️ 归档目录里的验证脚本和截图要进库 —— 它们是那套判据的实测依据，
 #    重现结论全靠它们。所以在 archive/ 下用 ! 反向排除。
 _shot_*.py
 _shot_*.png
@@ -76,3 +76,6 @@ _pack_zip.py
 _zoom_card*.png
 _shots/
 !archive/peak-quality/verify/*.py
+!archive/peak-quality/verify/screenshots/*.png
+!archive/peak-quality/verify/screenshots/_shots/
+!archive/peak-quality/verify/screenshots/_shots/*.png
