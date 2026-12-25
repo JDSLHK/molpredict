@@ -1397,6 +1397,14 @@ def _iso_fit_score(obs: dict, theo: dict) -> tuple[float | None, str]:
     parts: list[float] = []
     notes: list[str] = []
 
+    # ⚠️ 「一个实测值都没有」和「测了但没找到这个峰」是两件事（2026-12-25）
+    # ----------------------------------------------------------------
+    # 不选文件、也不手填 M+1/M+2 时，obs 是空字典。原来说成
+    # 「M+2 理论 30.8% 但实测没有这个峰」—— 用户根本没提供数据，
+    # 哪来的「实测没有」？这句话会让人以为自己漏看了谱图里的峰。
+    # 分开说：没有实测数据的，只陈述理论值，不冒充实测结论。
+    no_obs_at_all = not obs
+
     for tag, tol in (("M+1", 0.79), ("M+2", 0.95)):
         t = theo.get(tag)
         if t is None or t <= 0:
@@ -1407,7 +1415,10 @@ def _iso_fit_score(obs: dict, theo: dict) -> tuple[float | None, str]:
         if o is None or o <= ISOTOPE_NOISE_PCT:
             if t > 2.0:
                 parts.append(0.0)
-                notes.append(f"{tag} 理论 {t:.1f}% 但实测没有这个峰")
+                if no_obs_at_all:
+                    notes.append(f"{tag} 理论 {t:.1f}%，但没有实测数据可对")
+                else:
+                    notes.append(f"{tag} 理论 {t:.1f}% 但实测没有这个峰")
             continue
 
         # 弱峰：绝对偏差够小就算通过

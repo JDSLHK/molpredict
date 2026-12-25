@@ -27,8 +27,10 @@ zh_labels.json 是 `fetch_zh_names.py` 从 Wikidata 抓的，那个脚本
 
 所以分开存两个文件，查询时按优先级依次找：
 
-    data/zh_manual.json   ← 手工核对的，优先（约 500 条，每条都有出处）
-    data/zh_labels.json   ← Wikidata 抓的，兜底（约 4000 条）
+    data/zh_manual.json   ← 手工核对的，优先（970 条，每条都有出处）
+    data/zh_labels.json   ← Wikidata 抓的，兜底（3255 条）
+
+（这两个数字是产物文件的实际条数，不是估的 —— 改完脚本记得同步。）
 
 好处不只是避免写冲突：
   · 手工表可以随时单独重跑、单独校对，不用等抓取

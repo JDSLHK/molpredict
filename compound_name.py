@@ -70,15 +70,19 @@ def _data_dir() -> str:
 _DATA = _data_dir()
 _PATH_GZ = os.path.join(_DATA, "compounds.json.gz")
 _PATH_JSON = os.path.join(_DATA, "compounds.json")
-# 中文名表有两个来源，**分开存、分优先级**读取：
-#   zh_manual.json —— 人工逐条核对的核心代谢物（约 500 条），优先
-#   zh_labels.json —— 从 Wikidata 抓的社区标签（约 4000 条），兜底
+# 中文名表三个来源，**分开存、分优先级**读取（数字是实际条数，别凭印象写）：
+#   zh_manual.json   —— 人工逐条核对的核心代谢物（970 条），优先级最高
+#   zh_labels.json   —— 从 Wikidata 抓的社区标签（3255 条），中间档
+#   zh_fallback.json —— 按父类回退的兜底（177 条），最低
 #
 # 🚨 为什么不合成一个文件（2026-12-23）
 #   ① 抓取脚本是边抓边写盘的，我在旁边往里写会互相覆盖
-#   ② 两个来源的**可信度不同**：人工核对过的可以直接信，
+#   ② 来源的**可信度不同**：人工核对过的可以直接信，
 #      Wikidata 社区标签繁简混杂、偶尔张冠李戴，界面上要区别标注
 #   ③ 出问题能单独换掉其中一个，另一批不动
+#
+# ⚠️ 键是 **ChEBI ID**（字符串），不是分子式。查法：先按分子式拿到
+#    化合物条目，用条目的 id 来这里取中文名（见 zh_name）。
 _PATH_ZH_MANUAL = os.path.join(_DATA, "zh_manual.json")
 _PATH_ZH = os.path.join(_DATA, "zh_labels.json")
 _PATH_ZH_FALLBACK = os.path.join(_DATA, "zh_fallback.json")

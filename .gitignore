@@ -66,13 +66,14 @@ MolPredict-v*-win64.zip
 archive/peak-quality/builds/*.zip
 
 # 界面调试与验证脚本（本地用，不属于项目内容）
+# ⚠️ 注意别把构建工具混进来 —— _pack_zip.py 是发布流程的一环，
+#    README 让用户跑它，必须进库。
 # ⚠️ 归档目录里的验证脚本和截图要进库 —— 它们是那套判据的实测依据，
 #    重现结论全靠它们。所以在 archive/ 下用 ! 反向排除。
 _shot_*.py
 _shot_*.png
 _probe_*.py
 _verify_*.py
-_pack_zip.py
 _zoom_card*.png
 _shots/
 !archive/peak-quality/verify/*.py

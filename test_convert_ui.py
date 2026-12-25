@@ -380,18 +380,34 @@ def main():
     f.setFamily("Microsoft YaHei UI")
     app.setFont(f)
 
-    test_progress_real(app)
-    test_cancel_real(app)
-    test_fail_real(app)
-    test_flow_wiring(app)
-    test_dialog_state(app)
+    # ⚠️ testdata/ 不在仓库里（原始质谱数据体积大、含实验数据）。
+    # 这五项都要用真实的 Blk_01_POS.raw：前三项验转换的进度/取消/失败，
+    # 第四项要把确认框换成替身真转一次、验流程串联，第五项验对话框状态机。
+    # 缺文件就整组跳过 —— 直接崩会让人以为是代码坏了，而不是缺数据。
+    if os.path.exists(RAW):
+        test_progress_real(app)
+        test_cancel_real(app)
+        test_fail_real(app)
+        test_flow_wiring(app)
+        test_dialog_state(app)
+    else:
+        # 说「5 组、29 项」而不是「5 项」：5 是测试函数的个数，
+        # 这 5 组一共 29 项检查。只写「跳过 5 项」会让人以为整套只有 5 项。
+        print(f"\n跳过 29 项（5 组）需要真实 .raw 的测试，找不到 {RAW}")
+        print("  这些测的是转换链路：进度解析、取消、失败提示、流程串联、状态机。")
+        print("  要跑的话，把一份 Thermo .raw 放到 testdata/Blk_01_POS.raw，")
+        print("  或改本文件顶部的 RAW 常量指向你自己的文件。")
+        print("  其余测试（core / solve / compound / ms2）不依赖这个目录。")
 
     fails = [n for n, good, _ in results if not good]
     print("\n" + "=" * 60)
     if fails:
         print(f"失败 {len(fails)} 项：{'、'.join(fails)}")
         return 1
-    print(f"全部 {len(results)} 项通过")
+    if results:
+        print(f"全部 {len(results)} 项通过")
+    else:
+        print("0 项执行（缺测试数据，上面 29 项全跳过）")
     return 0
 
 

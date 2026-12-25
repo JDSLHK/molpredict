@@ -4,12 +4,17 @@
 上一版随机抽 40 个，37 个落在 <400，是抽样偏差。
 这一版按质量段分层，各段尽量取等量，才能给出可靠结论。
 """
-import sys, io, random
+import sys, io, os, random
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 from pyteomics import mzxml
 import numpy as np, core
 
-PATH = r"E:/GitHub/S-005-formula-finder/testdata/QC-1_POS.mzXML"
+HERE = os.path.dirname(os.path.abspath(__file__))
+# ⚠️ 不写死绝对路径（别人 clone 下来会报文件不存在）。
+#    默认取 testdata/ 下的 QC-1_POS，也可以命令行指一个。
+#    testdata/ 不进仓库，得自己放文件。
+PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    HERE, "testdata", "QC-1_POS.mzXML")
 
 BUCKETS = [(100, 200), (200, 300), (300, 400), (400, 500),
            (500, 600), (600, 750), (750, 950)]

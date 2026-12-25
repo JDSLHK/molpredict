@@ -163,7 +163,8 @@ print("=" * 78)
 print("7. 回归：RT 单位 + MS2 母离子物理一致性（2026-12-22 泰哥实测发现）")
 print("=" * 78)
 
-QC = r"E:\GitHub\S-005-formula-finder\testdata\QC-1_POS.mzXML"
+HERE = os.path.dirname(os.path.abspath(__file__))
+QC = os.path.join(HERE, "testdata", "QC-1_POS.mzXML")
 if os.path.exists(QC):
     import spectra
 

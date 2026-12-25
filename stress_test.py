@@ -6,12 +6,17 @@
 2. MS2 换掉 Top1 的频率（换得太频繁说明判据不稳）
 3. 可信度分布是否合理
 """
-import sys, io, random, time
+import sys, io, os, random, time
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 from pyteomics import mzxml
 import core, solve
 
-PATH = r"E:/GitHub/S-005-formula-finder/testdata/QC-1_POS.mzXML"
+HERE = os.path.dirname(os.path.abspath(__file__))
+# ⚠️ 不写死绝对路径（别人 clone 下来会报文件不存在）。
+#    默认取 testdata/ 下的 QC-1_POS，也可以命令行指一个。
+#    testdata/ 不进仓库，得自己放文件。
+PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    HERE, "testdata", "QC-1_POS.mzXML")
 
 # 收集所有 MS1 的强峰（占基峰 > 5%），按质量段分层抽 40 个
 strong = []

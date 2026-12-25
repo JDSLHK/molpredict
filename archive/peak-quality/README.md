@@ -39,7 +39,9 @@ code/
   build_contaminants.py 从原始数据构建 contaminants.json.gz
 
 data/
-  contaminants.json.gz  干扰物库（约 1300 条，1.8 MB 解压后）
+  contaminants.json.gz  干扰物库（20.8 KB 压缩 / 0.23 MB 解压）
+                          contaminants 808 条 + repeating_units 40
+                          + adducts 78 + solvents 38
 
 tests/
   test_contaminant.py   154 项测试
