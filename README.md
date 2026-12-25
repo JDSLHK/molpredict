@@ -2,7 +2,7 @@
 
 > **只填一个 m/z，剩下的交给它。** 选一份 `.raw` / `.mzXML` / `.mzML`，同位素、二级谱碎片、RDBE 全部自动算好，你直接看结论。
 
-**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.5-win64.zip`（42.5 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
+**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.5-win64.zip`（44.6 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
 
 ---
 
