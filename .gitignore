@@ -72,3 +72,5 @@ MolPredict-v*-win64.zip
 # 界面截图脚本与产物（本地验证用）
 _shot_*.py
 _shot_*.png
+_verify_blank_e2e.py
+_probe_*.py
