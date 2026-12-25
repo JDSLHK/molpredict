@@ -469,6 +469,18 @@ python _pack_zip.py
 
 `_pack_zip.py` 打完会顺手校验三件事：zip 内路径用正斜杠、没有已剥离功能的残留文件、压缩包没损坏。用 `zipfile` 而不是 PowerShell 的 `Compress-Archive`，是因为后者写反斜杠——Windows 资源管理器能解，`unzip` 和 macOS 上会生成畸形文件名。
 
+发到 GitHub Release：
+
+```bash
+python _upload_asset.py --md5                    # 生成 MD5.txt
+python _upload_asset.py <release_id> MolPredict-v1.0.5-win64.zip
+python _upload_asset.py <release_id> MD5.txt
+```
+
+`_upload_asset.py` 用 **64 KB 分块**传，不是一次性 sendall。原因是实测过：这台机器的网络在持续写入大块数据时会 RST（`ssl.SSLEOFError`），1 MB 分块传到 10~15 MB 必断，64 KB 能完整传完 44.6 MB。断掉的话脚本会自己删掉 `state=starter` 的空壳 asset 再重试，不会留下同名冲突。
+
+（上传失败时 GitHub 会在 release 上留一个 `state=starter` 的空壳，同名重传会 422 —— 这个坑踩过一次，脚本里已自动处理。）
+
 ```
 app.py                    # 界面
 solve.py                  # 推断主流程 + 评分
@@ -478,6 +490,7 @@ ms2.py                    # 二级谱碎片匹配
 spectra.py                # 读 .raw / .mzXML / .mzML + 转换缓存
 compound_name.py          # 分子式 → 化合物名
 _pack_zip.py              # 打发布包
+_upload_asset.py          # 传发布包到 GitHub Release（64 KB 分块）
 MolPredict.spec           # 打包配置
 demo.py                   # 命令行跑几个例子；python demo.py <文件>
 stress_test.py            # 全文件压测：MS2 命中率、Top1 变动频率

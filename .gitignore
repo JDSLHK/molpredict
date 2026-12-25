@@ -80,3 +80,6 @@ _shots/
 !archive/peak-quality/verify/screenshots/*.png
 !archive/peak-quality/verify/screenshots/_shots/
 !archive/peak-quality/verify/screenshots/_shots/*.png
+
+# 发布时临时生成的校验文件（随 Release 上传，不入库）
+MD5.txt
