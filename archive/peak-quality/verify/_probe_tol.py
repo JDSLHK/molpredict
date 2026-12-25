@@ -4,16 +4,17 @@
 tol_da=0.0007（0.7 mDa）在这些位置上够不着。
 用一个已知强峰 631.8041（6.4e9）直接验。
 """
+import tempfile
 import os
 
 import numpy as np
 
 import spectra
 
-BLANK = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-         r"\Blk_01_POS_15541e12060b94f5\Blk_01_POS.mzML")
-SAMPLE = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-          r"\SR_1_POS_87a201d13fbcd5a6\SR_1_POS.mzML")
+BLANK = os.path.join(tempfile.gettempdir(),
+         "MolPredict_convert", "Blk_01_POS_15541e12060b94f5", "Blk_01_POS.mzML")
+SAMPLE = os.path.join(tempfile.gettempdir(),
+          "MolPredict_convert", "SR_1_POS_87a201d13fbcd5a6", "SR_1_POS.mzML")
 
 MZ = 631.8041
 

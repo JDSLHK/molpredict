@@ -14,16 +14,17 @@
   - 样品强、空白几乎没有 → 应该是 overturn 或 irrelevant，不该 confirm
   - 两边都弱 → 不该下结论
 """
+import tempfile
 import os
 import sys
 
 import pollution as P
 import spectra
 
-BLANK = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-         r"\Blk_01_POS_15541e12060b94f5\Blk_01_POS.mzML")
-SAMPLE = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-          r"\SR_1_POS_87a201d13fbcd5a6\SR_1_POS.mzML")
+BLANK = os.path.join(tempfile.gettempdir(),
+         "MolPredict_convert", "Blk_01_POS_15541e12060b94f5", "Blk_01_POS.mzML")
+SAMPLE = os.path.join(tempfile.gettempdir(),
+          "MolPredict_convert", "SR_1_POS_87a201d13fbcd5a6", "SR_1_POS.mzML")
 
 
 def strong_clusters(path, min_int=3e8, gap=0.02, limit=20):

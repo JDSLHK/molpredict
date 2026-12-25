@@ -10,16 +10,17 @@
   ② confirm(via=level) 的样/空 是否都在 3 倍以下，有没有贴着 3.0 的
      —— 贴着说明阈值敏感，用户换数据就可能翻面
 """
+import os, tempfile
 import sys
 from collections import Counter, defaultdict
 
 import pollution as P
 import spectra
 
-BLANK = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-         r"\Blk_01_POS_15541e12060b94f5\Blk_01_POS.mzML")
-SAMPLE = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-          r"\SR_1_POS_87a201d13fbcd5a6\SR_1_POS.mzML")
+BLANK = os.path.join(tempfile.gettempdir(),
+         "MolPredict_convert", "Blk_01_POS_15541e12060b94f5", "Blk_01_POS.mzML")
+SAMPLE = os.path.join(tempfile.gettempdir(),
+          "MolPredict_convert", "SR_1_POS_87a201d13fbcd5a6", "SR_1_POS.mzML")
 
 
 def persistent(path, min_frac=0.55, min_int=3e4):

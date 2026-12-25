@@ -1,11 +1,12 @@
 """检查 confirm_via 的分布，确认 shape / level 两条路各覆盖什么。"""
+import os, tempfile
 import pollution as P
 import spectra
 
-BLANK = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-         r"\Blk_01_POS_15541e12060b94f5\Blk_01_POS.mzML")
-SAMPLE = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-          r"\SR_1_POS_87a201d13fbcd5a6\SR_1_POS.mzML")
+BLANK = os.path.join(tempfile.gettempdir(),
+         "MolPredict_convert", "Blk_01_POS_15541e12060b94f5", "Blk_01_POS.mzML")
+SAMPLE = os.path.join(tempfile.gettempdir(),
+          "MolPredict_convert", "SR_1_POS_87a201d13fbcd5a6", "SR_1_POS.mzML")
 
 CASES = {
     "可疑6个": [113.1076, 157.1339, 87.0555, 115.1232, 89.0711, 97.0762],

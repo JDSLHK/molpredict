@@ -7,6 +7,7 @@ confirm 的前提是「两边都贯穿全程」。所以要先从**空白**里�
 贯穿型信号（背景污染的定义就是这个），再看同样位置样品里有没有。
 这才是真正能验 confirm 是否判对的方向。
 """
+import tempfile
 import os
 import sys
 from collections import defaultdict
@@ -14,10 +15,10 @@ from collections import defaultdict
 import pollution as P
 import spectra
 
-BLANK = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-         r"\Blk_01_POS_15541e12060b94f5\Blk_01_POS.mzML")
-SAMPLE = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-          r"\SR_1_POS_87a201d13fbcd5a6\SR_1_POS.mzML")
+BLANK = os.path.join(tempfile.gettempdir(),
+         "MolPredict_convert", "Blk_01_POS_15541e12060b94f5", "Blk_01_POS.mzML")
+SAMPLE = os.path.join(tempfile.gettempdir(),
+          "MolPredict_convert", "SR_1_POS_87a201d13fbcd5a6", "SR_1_POS.mzML")
 
 
 def persistent_mz(path, min_scans_frac=0.85, min_int=1e5, limit=40):

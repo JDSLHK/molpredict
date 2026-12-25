@@ -7,16 +7,17 @@
 数据：testdata/same/{Blk_01_POS, SR_1_POS}.raw（同批、同方法、POS）
 参照：上一轮那两份「随手找的历史数据」，应当被拦下
 """
+import tempfile
 import os
 import sys
 
 import pollution as P
 import spectra
 
-BLANK = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-         r"\Blk_01_POS_15541e12060b94f5\Blk_01_POS.mzML")
-SAMPLE = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-          r"\SR_1_POS_87a201d13fbcd5a6\SR_1_POS.mzML")
+BLANK = os.path.join(tempfile.gettempdir(),
+         "MolPredict_convert", "Blk_01_POS_15541e12060b94f5", "Blk_01_POS.mzML")
+SAMPLE = os.path.join(tempfile.gettempdir(),
+          "MolPredict_convert", "SR_1_POS_87a201d13fbcd5a6", "SR_1_POS.mzML")
 
 # 挑几个实际有信号的位置来抽 EIC。先不指定 m/z ——
 # extract_eic 需要一个 m/z，但闸门只看 rt_span/n_scans，

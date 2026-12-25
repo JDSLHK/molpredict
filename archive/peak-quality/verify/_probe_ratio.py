@@ -4,13 +4,14 @@
 这个 m/z 的信号**全部可以由背景解释**，没有额外的样品成分。
 这种位置不该判 irrelevant（"背景没波及"），因为背景明明波及了。
 """
+import os, tempfile
 import pollution as P
 import spectra
 
-BLANK = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-         r"\Blk_01_POS_15541e12060b94f5\Blk_01_POS.mzML")
-SAMPLE = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-          r"\SR_1_POS_87a201d13fbcd5a6\SR_1_POS.mzML")
+BLANK = os.path.join(tempfile.gettempdir(),
+         "MolPredict_convert", "Blk_01_POS_15541e12060b94f5", "Blk_01_POS.mzML")
+SAMPLE = os.path.join(tempfile.gettempdir(),
+          "MolPredict_convert", "SR_1_POS_87a201d13fbcd5a6", "SR_1_POS.mzML")
 
 CASES = [113.1076, 157.1339, 87.0555, 115.1232, 89.0711, 97.0762]
 # 加上已知正确的对照

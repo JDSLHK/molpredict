@@ -720,7 +720,7 @@ def _short_path(p: str, maxlen: int = 62) -> str:
     """把长路径压成「C:\\…\\末两节」的形式。
 
     为什么不直接全显示：缓存目录长这样 ——
-        C:\\Users\\tyliu\\AppData\\Local\\Temp\\MolPredict_convert\\Blk_01_POS_1586ffd6b8cda1c4\\Blk_01_POS.mzML
+        C:\\Users\\<用户名>\\AppData\\Local\\Temp\\MolPredict_convert\\Blk_01_POS_1586ffd6b8cda1c4\\Blk_01_POS.mzML
     90 多个字符，塞在 620px 宽的对话框里必然换行，而且断在一个毫无意义
     的位置（实测断成了「结果在这里：\\nC:\\n\\Users\\...」，单独一行一个
     「C:」）。压掉中间那串对用户没信息量的用户名/AppData/Temp，
@@ -1078,7 +1078,25 @@ class RawConvertDialog(QDialog):
 
         不给「确定」按钮直接失败 —— 用户可能装在别的盘，或者用的是
         ProteoWizard 的便携版。让他手动指一下比让他自己去猜装哪了有用。
+
+        ⚠️ 标题和副标题必须在这里一起重置（2026-12-25）
+        ------------------------------------------------
+        _refresh_state() 一进这个分支就 return，后面的 ②③④ 状态不会跑。
+        原来这里只改 warn 和按钮文字，没碰 head/sub —— 于是出现自相矛盾的
+        界面：标题还留着上一轮算出来的「这个文件已经转换好了」，下面黄框
+        却在说「没找到 msconvert.exe」。用户会以为工具装好了但还是不能转。
+        触发路径很日常：先选一个已转换过的文件（标题变「已经转换好了」），
+        再手动清空 msconvert 路径（想换一个版本），标题就卡在旧文案上。
         """
+        self.head.setText("这个文件要先转换成 mzML 才能读")
+        self.sub.setText(
+            "ProteoWizard 的 msconvert 负责转换。转换结果会缓存起来，"
+            "同一个文件再选一次就不用重转了。"
+        )
+        # 「69 MB · 预计 9 秒」这栏也要复位：上一轮可能写的是「已转换过」
+        self.est_lbl.setText(
+            f"{_fmt_size(self.size)}　·　预计 {_est_seconds(self.size):.0f} 秒"
+        )
         self.warn.setText(
             "没找到 msconvert.exe。要读 .raw 必须先装 ProteoWizard"
             "（proteowizard.sourceforge.io，免费），装完通常会自动找到；"

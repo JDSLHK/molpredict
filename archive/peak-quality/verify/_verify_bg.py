@@ -5,6 +5,7 @@
 真正要验的是「空白里贯穿」的那些位置：confirm / under_peak /
 irrelevant 三种结论都只在这种情况下才会出现。
 """
+import tempfile
 import os
 import sys
 from collections import Counter, defaultdict
@@ -12,10 +13,10 @@ from collections import Counter, defaultdict
 import pollution as P
 import spectra
 
-BLANK = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-         r"\Blk_01_POS_15541e12060b94f5\Blk_01_POS.mzML")
-SAMPLE = (r"C:\Users\tyliu\AppData\Local\Temp\MolPredict_convert"
-          r"\SR_1_POS_87a201d13fbcd5a6\SR_1_POS.mzML")
+BLANK = os.path.join(tempfile.gettempdir(),
+         "MolPredict_convert", "Blk_01_POS_15541e12060b94f5", "Blk_01_POS.mzML")
+SAMPLE = os.path.join(tempfile.gettempdir(),
+          "MolPredict_convert", "SR_1_POS_87a201d13fbcd5a6", "SR_1_POS.mzML")
 
 
 def persistent(path, min_frac=0.70, min_int=1e5):
