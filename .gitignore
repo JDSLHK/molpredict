@@ -76,3 +76,15 @@ _shot_*.py
 _shot_*.png
 _verify_blank_e2e.py
 _probe_*.py
+build_v116/
+dist_v116/
+_pack_zip.py
+_probe_topbar.py
+_probe_width.py
+_probe_1296.py
+_probe_dpi.py
+_probe_html.py
+_verify_bold.py
+_verify_label.py
+_zoom_card*.png
+_shot_*_zoom.png

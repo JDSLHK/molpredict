@@ -87,13 +87,37 @@ def _show_name(label, path: str, readable: str, placeholder: str,
     截尾部会剩下「009-D1B-A3-RA187_QC…」，看不出是 POS 还是 NEG；
     截中间能同时保住批次头和极性尾。LC-MS 数据一份文件动辄几十个
     字符，这里只能取最省地方又最可辨认的截法。
+
+    🚨 双通道下还要保住「样品 vs 空白」的差别（2026-12-25）
+    ------------------------------------------------
+    上面那个截法在**单通道**时够用，但加了空白通道就出问题了 ——
+    同批次的样品和空白文件名只差中间一小段：
+        009-D1B-A3-RA187_QC-1_POS.mzML
+        009-D1B-A3-RA187_Blk_01_POS.mzML
+    两头都一样（批次头 + 极性尾），截中间正好把唯一的区别
+    （QC-1 / Blk_01）截掉，两个标签显示成同一个字符串。
+    用户会以为选了两个同样的文件，而这两份恰恰是要对比的。
+
+    所以改成：中间截断之后如果丢了区别，就退化成「尾部保留」——
+    尾部能保住 QC-1 / Blk_01 这种真正的区分段。
     """
     name = os.path.basename(path)
     if len(name) > width:
         keep = width - 1
         head = keep // 2 + 2
         tail = keep - head
-        name = name[:head] + "…" + (name[-tail:] if tail > 0 else "")
+        mid = name[:head] + "…" + (name[-tail:] if tail > 0 else "")
+        # 中间截断把原名的「中段」整段丢了。这里判断：如果中段里含有
+        # 区分性片段（样品/空白文件名通常只在这一段不同），就改用
+        # 保留尾部的截法 —— 尾部至少能留下 QC-1 / Blk_01 这类词。
+        dropped = name[head:len(name) - tail] if tail > 0 else name[head:]
+        _markers = ("qc", "blk", "blank", "sample", "std", "mix", "pool")
+        if any(m in dropped.lower() for m in _markers) and tail > 0:
+            # 保留 3 字符批次头（「009」），够认出是哪一批，
+            # 剩下的宽度全给尾部 —— 区分段（QC-1 / Blk_01）在尾部。
+            name = name[:3] + "…" + name[-(width - 4):]
+        else:
+            name = mid
     label.setText(name)
     label.setToolTip(
         path if readable == path
@@ -1600,7 +1624,10 @@ class MainWindow(QMainWindow):
         # 看着像首位被裁掉了。加上「例」字，光标落在「例」前面，
         # 即使叠上也一眼能看出那是提示而不是真实输入。
         self.mz_edit.setPlaceholderText("例 317.0564")
-        self.mz_edit.setFixedWidth(132)
+        # 132 → 124（2026-12-25）：把 8px 让给文件名标签。
+        # 最长的实际输入是 8 位（「114.0662」），字体宽约 62px，
+        # 124 仍有一倍余量。
+        self.mz_edit.setFixedWidth(124)
         self.mz_edit.setObjectName("mzEdit")
         self.mz_edit.returnPressed.connect(self._on_analyze)
         h.addWidget(self.mz_edit)
@@ -1725,7 +1752,12 @@ class MainWindow(QMainWindow):
 
         name = QLabel(placeholder)
         name.setObjectName("fileLabel")
-        name.setFixedWidth(140)
+        # 140 → 148（2026-12-25）
+        # 「未选文件（只按质量推断）」实测字宽 144px，固定 140 会把
+        # 末尾「断）」两个字符裁掉一半 —— 截图里那句看着像没写完。
+        # 加到 148 留 4px 余量。多出来的 8px 从 mz 输入框
+        # （132→124，8 位 m/z 仍够）匀过来，总宽不变。
+        name.setFixedWidth(148)
         rl.addWidget(name)
 
         clr = QToolButton()
@@ -4094,7 +4126,12 @@ class MainWindow(QMainWindow):
                 if _cut < 0:
                     _cut = _r0.find("m/z 还对上了")
                 if _cut > 0:
-                    _r0 = _r0[:_cut].rstrip("，, 。")
+                    # 🚨 剥完必须补回句号（2026-12-25 看 confirm 截图发现）
+                    # 原来只 rstrip("，, 。")，把结尾标点一起去掉了，
+                    # 界面上就出现一条没有句号、悬在那里的话：
+                    #   「……连梯度的首尾都还有 4.9e+06 的响应」
+                    # 中文正文里每条理由都是完整句子，缺标点看着像被截断。
+                    _r0 = _r0[:_cut].rstrip("，, 。；; ") + "。"
             reasons[_r0_idx] = _r0
         if hit and verdict == "pollute":
             # 🚨 别把实测句也滤掉（2026-12-25）
