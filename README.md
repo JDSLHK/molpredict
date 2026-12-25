@@ -491,6 +491,7 @@ spectra.py                # 读 .raw / .mzXML / .mzML + 转换缓存
 compound_name.py          # 分子式 → 化合物名
 _pack_zip.py              # 打发布包
 _upload_asset.py          # 传发布包到 GitHub Release（64 KB 分块）
+_shoot_convert.py         # 重拍 docs/screenshots 里那三张转换对话框截图
 MolPredict.spec           # 打包配置
 demo.py                   # 命令行跑几个例子；python demo.py <文件>
 stress_test.py            # 全文件压测：MS2 命中率、Top1 变动频率
