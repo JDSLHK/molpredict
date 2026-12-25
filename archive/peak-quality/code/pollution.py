@@ -169,6 +169,82 @@ _SCORE_WEAK = 45      # 有点像
 _FULL_RT_DETECT = 0.90
 _FULL_RT_EDGE = 5.0e5
 
+# ── 相对贯穿判据：补偿绝对门槛在低浓度侧的盲区（2026-12-25）──────────
+#
+# 🚨 为什么绝对门槛不够（同批真实数据 testdata/same 跑出来的）
+# ------------------------------------------------------
+# 空白侧的背景强度经常比样品侧低一个量级。实测：
+#   m/z 118.0865  空白 detect=100%（真正每张谱都有）  edge_level=2.48e5
+#   m/z  86.0966  空白 detect=100%                    edge_level=1.63e5
+# 两条都因为 2.48e5 / 1.63e5 < 5e5 判成「不贯穿」，于是
+# compare_blank 走了 no_info / overturn —— 而空白其实铺满全程。
+# 5e5 是给**样品**定的噪底基准，拿它卡空白就等于要求背景
+# 跟样品一样强，这不成立。
+#
+# 所以补一条只看形状、不看绝对强度的判据：
+#   detect_rate >= 95%   几乎每张扫描都测得到
+#   edge_frac  >= 0.10   两端至少是峰值的 10%（不是噪底偶尔越线）
+# 两条同时满足就算贯穿。相对判据不跨仪器，正好补绝对门槛的短板。
+#
+# ⚠️ 为什么门槛定这么严（95% / 10%）
+# ------------------------------
+# 相对判据没有强度兜底，松一点就会把「噪底铺满全程」也算成贯穿 ——
+# 那正是 5e5 门槛本来要挡的东西。实测 118.0865 的样品侧：
+# detect=89%（差一点）、edge_frac 极低，不该算贯穿；
+# 而空白侧 detect=100%、edge_frac 也高，该算。95% 正好把两者分开。
+_FULL_RT_DETECT_STRICT = 0.95
+_FULL_RT_EDGE_FRAC = 0.10
+
+# ── 强度判据：样品里的信号能不能被背景完全解释（2026-12-25）──────────
+#
+# 🚨 为什么还需要这条 —— 形状判据在「样品侧被基质抑制」时会整片漏掉
+# ----------------------------------------------------------
+# 同批真实数据（testdata/same）里 6 个被判 irrelevant 的反例，样品侧的
+# detect_rate 只有 70~85%，两条贯穿判据都不认。可它们的字符画是：
+#   m/z 87.0555  样品 [▆▆▄▃▃▃▂▂▂▁▁▁▂▁▁▅▅▁▁▁▄▂▁▁▁▁▁▁▁▁▁▁▁ ▁▁▁▄▅▅▇▇███▇]
+#                空白 [▅▅█▄▃▃▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁ ▁▁▃▅▅▆▇███▇]
+# 两条几乎重合，样品峰值 2.0e6 = 空白峰值 2.0e6 —— 背景就是样品里
+# 看到的全部信号。判「背景没波及这一档」明确是错的。
+#
+# 中段强度掉到检测阈以下，扫描就算"测不到"，detect_rate 就上不去。
+# 但中段低 ≠ 没信号，基质抑制本来就是样品侧的常态。所以这里不看
+# 形状，直接看强度：样品峰值不超过空白的这个倍数，就是「没有额外信号」。
+#
+# ⚠️ 阈值为什么是 3.0
+# ----------------
+# 实测分界（同批数据）：
+#   6 个可疑项        样/空 = 0.09 0.19 1.03 0.33 1.74 0.97
+#   3 个 under_peak   样/空 = 11.0 267  295
+# 中间空出 6 倍。
+# 太小（≈1.2）：基质增强会让背景在样品里比空白高几倍，会把「背景被
+#   增强」误判成「样品里有额外信号」，那正好又回到 irrelevant。
+# 太大（≈10）：低浓度真峰叠在背景上时样/空 只有个位数，会被吞进
+#   confirm，丢掉 under_peak 那条定量提醒。
+_SAME_AS_BLANK_RATIO = 3.0
+
+
+def _looks_full_rt(shape: dict) -> tuple[bool, str]:
+    """判断这个信号是否贯穿全程。返回 (是否贯穿, 依据)。
+
+    两条路满足其一即可：
+      ① 绝对：detect >= 90% 且两端强度 >= 5e5   （原判据，抗噪底）
+      ② 相对：detect >= 95% 且两端 >= 峰值的 10% （补低浓度侧盲区）
+
+    ② 存在的理由见 _FULL_RT_DETECT_STRICT 上面的注释 ——
+    空白里的背景常常比样品弱一个量级，只用绝对门槛会漏。
+    """
+    if not shape:
+        return False, ""
+    det = float(shape.get("detect_rate") or 0.0)
+    edge = float(shape.get("edge_level") or 0.0)
+    frac = float(shape.get("edge_frac") or 0.0)
+
+    if det >= _FULL_RT_DETECT and edge >= _FULL_RT_EDGE:
+        return True, "absolute"
+    if det >= _FULL_RT_DETECT_STRICT and frac >= _FULL_RT_EDGE_FRAC:
+        return True, "relative"
+    return False, ""
+
 
 def _ramp(x: float, lo: float, hi: float) -> float:
     """把 x 从 [lo, hi] 线性映射到 [0, 1]，超出范围截断。"""
@@ -614,8 +690,12 @@ def judge(eic: dict, hits: list[dict] | None = None) -> dict:
     #     这一条看的是「响应覆盖整个梯度」，说的是「是不是依赖保留」。
     # 后者是更根本的性质。135 个空白峰里有 11 个满足它，
     # 而 102.1280 这种「前段空白 + 中段宽包」也正是靠这条抓到的。
-    full_rt = (shape["detect_rate"] >= _FULL_RT_DETECT
-               and shape["edge_level"] >= _FULL_RT_EDGE)
+    # 🚨 绝对门槛 + 相对门槛，见 _looks_full_rt 的注释（2026-12-25）
+    # ------------------------------------------------------
+    # 原来只写 `detect >= 90% and edge_level >= 5e5`。同批真实数据
+    # 证明这会在低浓度侧漏判：空白里 detect=100% 的背景，
+    # 两端只有 2.48e5，被判成不贯穿。
+    full_rt, _full_rt_why = _looks_full_rt(shape)
 
     # ── 第三类：死体积峰（2026-12-24 调查后新增）──────────────────
     # 🚨 为什么必须单列一类
@@ -1054,6 +1134,7 @@ BLANK_STATE_TEXT = {
     "confirm": "空白里也有",
     "overturn": "空白里没有",
     "irrelevant": "空白里有、样品里没有",
+    "under_peak": "空白里有背景，样品这里是真峰",
     "no_info": "空白比对没有给出信息",
     "incomparable": "两份数据的色谱条件不一样",
 }
@@ -1175,6 +1256,7 @@ def compare_blank(sample_eic: dict, blank_eic: dict,
     if not compat["ok"]:
         return {
             "state": "incomparable",
+            "confirm_via": "",
             "sample_full_rt": bool(sample_res.get("full_rt")),
             "blank_full_rt": bool(blank_res.get("full_rt")),
             "sample_level": float(ss.get("edge_level") or 0.0),
@@ -1190,6 +1272,7 @@ def compare_blank(sample_eic: dict, blank_eic: dict,
     if not bs:
         return {
             "state": "overturn" if (ss and sample_res.get("full_rt")) else "no_info",
+            "confirm_via": "",
             "sample_full_rt": bool(sample_res.get("full_rt")),
             "blank_full_rt": False,
             "sample_level": float(ss.get("edge_level") or 0.0),
@@ -1204,6 +1287,7 @@ def compare_blank(sample_eic: dict, blank_eic: dict,
     if not ss:
         return {
             "state": "irrelevant",
+            "confirm_via": "",
             "sample_full_rt": False,
             "blank_full_rt": bool(blank_res.get("full_rt")),
             "sample_level": 0.0,
@@ -1217,19 +1301,112 @@ def compare_blank(sample_eic: dict, blank_eic: dict,
     s_full = bool(sample_res.get("full_rt"))
     b_full = bool(blank_res.get("full_rt"))
 
+    # ── 样品侧是不是「一个集中的真峰」──────────────────────────
+    # 真峰的特征是中位比低、首尾低、峰宽窄；
+    # 而「样品里根本没有这个信号」是中位比为 0、没有峰形。
+    #   med_ratio < 0.15  除峰附近外基本是基线
+    #   edge_frac < 0.10  两端落回基线
+    #   w50_frac < 0.15   峰宽不超过梯度的 15%
+    # 三条都满足才算「这里是真峰」，宁可保守 —— 判错的代价是
+    # 让用户以为定量不受影响，那比不判更糟。
+    #
+    # 🚨 这个判断必须放到分支外面，两个分支都要用（2026-12-25）
+    # ---------------------------------------------------
+    # 原来只在「空白贯穿、样品不贯穿」那一支里算，因为当时以为
+    # 「两边都贯穿」就一定是背景。同批数据实测反例 m/z 114.0664：
+    #   样品 [          █▂                                        ]
+    #        基底 1.5e6 铺满全程、中间一个 1.0e9 的巨峰
+    #        首尾 1.7e6 >= 5e5 → full_rt=True（被基底顶上去了）
+    #   空白 [█▇▇▆▆▅▅▄▄▄▃▃▂▃▂▂▂▃▃▃▃▃▄▄▄▅▄▄▅▅▆▇▆▆▇▆▅]  2.7e6 铺满
+    # 两边都 full_rt，按老逻辑判 confirm 并写「确认为背景」。
+    # 可样品峰值是空白的 373 倍 —— 这里分明是一个真峰，背景只是
+    # 垫在底下。该说的是 under_peak（峰面积里掺着背景），不是
+    # 「这个信号来自系统」。
+    _med = float(ss.get("med_ratio") or 0.0)
+    _edge = float(ss.get("edge_frac") or 0.0)
+    _w50 = float(ss.get("w50_frac") or 0.0)
+    _imax = float(ss.get("imax") or 0.0)
+    _bmax = float(bs.get("imax") or 0.0)
+    _has_peak = (_imax > 0
+                 and _med < 0.15
+                 and _edge < 0.10
+                 and _w50 < 0.15)
+    # 真峰还得**明显高过背景**才算数。纯背景的 med_ratio/edge_frac
+    # 也可能很低（114.0664 的空白侧 edge_frac=0.69 不算，但 100.0759
+    # 的样品侧 med=0.024、edge=0.56 —— 形状像峰，实则全程铺着）。
+    # 加上「峰值超过空白 3 倍」这一条，两种情形才能分开。
+    _peak_over_bg = _bmax > 0 and _imax > _bmax * _SAME_AS_BLANK_RATIO
+
+    confirm_via = ""
     if s_full and b_full:
-        state = "confirm"
+        if _has_peak and _peak_over_bg:
+            # 两边都贯穿，但样品侧是一个远高于背景的真峰 ——
+            # 背景垫在底下被峰盖住了，正是 under_peak 说的情形。
+            state = "under_peak"
+        else:
+            state = "confirm"
+            confirm_via = "shape"
     elif s_full and not b_full:
         state = "overturn"
     elif b_full and not s_full:
-        state = "irrelevant"
+        # 🚨 「空白贯穿、样品不贯穿」有三种完全不同的情形（2026-12-25）
+        # ------------------------------------------------------
+        # 用同批真实数据（testdata/same）跑出来的反例：
+        #   m/z 72.0809  样品 [       █            ] 一个干净单峰
+        #                空白 [█▆▅▅▄▃▂▃▃▂▂▂▂▁▁▁▁▁▁▁] 全程铺满
+        # 样品是正常色谱峰（峰宽 0.1 min、两端只有峰值的 0.9%），
+        # 只因为它浓度低、两端强度 1.8e5 没够到 5e5 的绝对门槛，
+        # full_rt 就是 False。原来的实现直接判 irrelevant ——
+        # 意思变成「背景没污染到这个 m/z」，但背景明明就在这里。
+        #
+        # 真相是：这个 m/z 有背景，同时样品在这里有一个真峰，
+        # 两者叠在一起。这恰恰是卡片上那句「背景和真峰可能叠在
+        # 同一个 m/z 上」说的情形，而判定却说它们无关。
+        #
+        # 区分办法见上面 _has_peak 的定义（提到分支外面了，
+        # 因为 s_full and b_full 那一支也要用）。
+        if _has_peak:
+            state = "under_peak"
+        elif _bmax > 0 and _imax <= _bmax * _SAME_AS_BLANK_RATIO:
+            # 🚨 第三种情形：样品里的信号**全部能由背景解释**（2026-12-25）
+            # ----------------------------------------------------
+            # 同批数据（testdata/same）实测 6 个被判 irrelevant 的反例：
+            #
+            #   m/z 87.0555  样品 [▆▆▄▃▃▃▂▂▂▁▁▁▂▁▁▅▅▁▁▁▄▂▁▁▁▁▁▁▁▁▁▁▁ ▁▁▁▄▅▅▇▇███▇]
+            #                空白 [▅▅█▄▃▃▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁ ▁▁▃▅▅▆▇███▇]
+            #   两条曲线几乎重合：开头有峰、中段低、末尾升高（强保留物
+            #   在梯度末被冲出来）。样品峰值 2.0e6 = 空白峰值 2.0e6，
+            #   比值 1.03 —— 样品里**没有任何超出背景的东西**。
+            # 判 irrelevant（「背景没波及这一档」）在这里是明确错的：
+            # 背景波及得非常彻底，它就是样品里看到的全部信号。
+            #
+            # 它们为什么没走 full_rt：detect_rate 只有 70~85%。中段
+            # 强度掉到检测阈以下，扫描就"测不到"了。可中段低不等于
+            # 没信号，基质效应抑制本来就是样品侧的常态。
+            #
+            # 分界靠峰值比，不靠形状 —— 实测数据把界线摆得很干净：
+            #   6 个可疑项        样/空 = 0.09 0.19 1.03 0.33 1.74 0.97
+            #   3 个 under_peak   样/空 = 11.0 267  295
+            # 中间空出 6 倍。取 3.0，两边都有余量。
+            #
+            # ⚠️ 阈值不能太小：基质增强会让背景在样品里比空白高几倍，
+            #    卡在 1.x 会把「背景被增强」误判成「样品里有额外信号」。
+            #    也不能太大：低浓度真峰叠加时样/空 只有个位数，
+            #    卡到 10 就会把真峰吞进 confirm。3.0 是这两个风险的折中。
+            state = "confirm"
+            confirm_via = "level"
+        else:
+            state = "irrelevant"
     else:
         state = "no_info"
 
     return {
         "state": state,
+        "confirm_via": confirm_via,
         "sample_full_rt": s_full,
+        "sample_imax": float(ss.get("imax") or 0.0),
         "blank_full_rt": b_full,
+        "sample_verdict": sample_res.get("verdict"),
         "sample_level": float(ss.get("edge_level") or 0.0),
         "blank_level": float(bs.get("edge_level") or 0.0),
         "blank_imax": float(bs.get("imax") or 0.0),
@@ -1268,14 +1445,79 @@ def blank_sentences(cmp: dict, mz: float) -> tuple[list[str], str | None]:
         # 就是同一件事说两遍 —— 而这句本来就不带任何新信息。
         # 第 2 条真正要给的增量是**机制**（空白里没有样品也有信号，
         # 说明来源在系统一侧）和**后果**（定量要扣掉这部分）。
-        out = [
-            f"对比过空白进样：同一个 m/z 在空白里也贯穿了整条梯度"
-            f"（{bd*100:.0f}% 的扫描测得到，两端还有 {bl:.1e} 的响应）。"
-            f"样品里是 {sl:.1e} —— 这个信号**不依赖样品就存在**。",
-            "空白里没有样品，同一个位置照样有信号，"
-            "说明它来自流动相、管路或进样系统，不是样品成分。"
-            "定量时这个 m/z 的峰面积里含有这部分背景。",
-        ]
+        # 🚨 confirm 有两种来源，文案必须分开（2026-12-25）
+        # -------------------------------------------------
+        #   via=shape  两边形状都贯穿 —— 典型背景，可以说「不依赖样品就存在」
+        #   via=level  只有空白贯穿，但样品里的信号没超过空白 ——
+        #              样品侧被基质抑制，同一份背景在样品里显得断续
+        #
+        # 第二种不能套第一种的话。「样品里是 3.7e5 —— 这个信号不依赖
+        # 样品就存在」读起来像在说样品也铺满全程，可样品侧的 detect_rate
+        # 只有 85%，中段是断的。要如实说：样品里的强度从头到尾都没超过
+        # 空白，多出来的那部分不存在。
+        _via = cmp.get("confirm_via") or "shape"
+        if _via == "level":
+            _si = float(cmp.get("sample_imax") or 0.0)
+            _ratio = (_si / bi) if bi > 0 else 0.0
+            # 🚨 措辞按比值分档（2026-12-25 实测发现）
+            # ------------------------------------
+            # 原来一律写「最高点只有 X，是空白峰高的 Y% —— 样品里没有
+            # 超出背景的部分」。这里踩了两个坑：
+            #   ① 87.0555 ratio=103%、89.0711 ratio=174%，说「只有」
+            #      和「没有超出」就是自相矛盾
+            #   ② 157.1339 ratio=19%，说「基本相当」同样不成立
+            #      （4.4e5 vs 2.3e6，差 5 倍）
+            # 所以分三档，每档各自如实。
+            if _ratio <= 0.50:
+                _cmp_txt = (f"而样品里它的最高点是 {_si:.1e}，只有空白峰高"
+                            f"（{bi:.1e}）的 {_ratio*100:.0f}% —— 比背景还低，"
+                            f"样品里没有超出背景的部分。")
+            elif _ratio <= 1.15:
+                _cmp_txt = (f"而样品里它的最高点是 {_si:.1e}，"
+                            f"与空白峰高（{bi:.1e}）基本相当 —— "
+                            f"样品里没有超出背景的部分。")
+            else:
+                _cmp_txt = (f"而样品里它的最高点是 {_si:.1e}，"
+                            f"只有空白峰高（{bi:.1e}）的 {_ratio*100:.0f}%"
+                            f" —— 同一量级，超出的那点还不足以构成"
+                            f"一个独立的成分。")
+            out = [
+                f"对比过空白进样：空白里这个 m/z 贯穿全程"
+                f"（{bd*100:.0f}% 的扫描测得到，两端还有 {bl:.1e}）。"
+                + _cmp_txt,
+                "样品侧看起来断续（中段掉到检测阈以下），那是基质抑制"
+                "把背景压低了，不是那里没有背景。空白里没有样品时"
+                "同一个位置照样有信号，说明来源在流动相、管路或进样系统。"
+                "定量时这个 m/z 的峰面积里含有这部分背景。",
+            ]
+        else:
+            out = [
+                f"对比过空白进样：同一个 m/z 在空白里也贯穿了整条梯度"
+                f"（{bd*100:.0f}% 的扫描测得到，两端还有 {bl:.1e} 的响应）。"
+                f"样品里是 {sl:.1e} —— 这个信号**不依赖样品就存在**。",
+                "空白里没有样品，同一个位置照样有信号，"
+                "说明它来自流动相、管路或进样系统，不是样品成分。"
+                "定量时这个 m/z 的峰面积里含有这部分背景。",
+            ]
+        # 🚨 样品侧判成 early（死体积峰）时，标题不能说「确认为背景」
+        # ------------------------------------------------------
+        # 同批数据实测（2026-12-25）：m/z 100.0759
+        #   样品 [▄█▃▂▁           ▄▄▅▅]  峰在 0.06 min（死体积）
+        #   空白 [▅▅▃▂▁           ▆▇█▇]  峰在 0.95 min（梯度末尾）
+        # 两边 full_rt 都为真（都铺满全程），所以判 confirm。
+        # 「这个 m/z 来自系统」这个大方向没错，但「背景」这个词
+        # 对不上 —— 样品那边的实际成因是死体积流出，该查的是
+        # 进样溶剂而不是流动相。标题混用会让用户查错地方。
+        if cmp.get("sample_verdict") == "early":
+            return out, "⚠ 空白里也有这个信号（样品侧像是死体积峰）"
+        # 🚨 via=level 的标题不能写「确认为背景」（2026-12-25）
+        # -------------------------------------------------
+        # 结论是对的，但「确认」这个词在用户读来意味着「两边都看到了
+        # 同一条贯穿的线」。而 level 这条路上样品侧是断续的 —— 用户
+        # 回头去看 EIC 会发现样品里并没有贯穿，反而怀疑软件在瞎说。
+        # 所以标题要给的是**判据本身**：样品里没有超过空白的信号。
+        if _via == "level":
+            return out, "⚠ 空白里有这个背景，样品里没看到超出它的成分"
         return out, "⚠ 空白里也有这个信号，确认为背景"
 
     if st == "overturn":
@@ -1292,11 +1534,60 @@ def blank_sentences(cmp: dict, mz: float) -> tuple[list[str], str | None]:
         return out, "? 空白里没有这个信号"
 
     if st == "irrelevant":
+        # 🚨 措辞改过（2026-12-25）：原来写「背景存在，只是没有污染到这个
+        # m/z」，读起来像是「可以放心用」。但走到这里的情况已经收窄了 ——
+        # 既不是集中真峰（那走 under_peak），样品峰值又明显超过空白
+        # （否则走 confirm/via=level），说明样品里确实有超出背景的东西，
+        # 只是形状不像一个干净的单峰（可能拖尾、可能多峰、可能是
+        # 抬起的基线）。所以说法要落在「背景没盖住它，但形态值得看一眼」。
         out = [
-            f"空白里这个 m/z 确实贯穿全程（{bd*100:.0f}% 扫描、两端 {bl:.1e}），"
-            f"但样品里并不贯穿 —— 说明背景存在，只是没有污染到这个 m/z。",
+            f"空白里这个 m/z 确实贯穿全程（{bd*100:.0f}% 扫描、两端 {bl:.1e}）。"
+            f"样品里的信号明显高过空白，形状也不像集中的单峰 —— "
+            f"背景没有盖住它，但这条背景仍然存在，峰面积里掺着一部分。",
         ]
         return out, None
+
+    if st == "under_peak":
+        # 🚨 这一档是「背景 + 真峰叠在一起」（2026-12-25 同批数据跑出来的）
+        # -------------------------------------------------------
+        # 不能只说「背景存在但没影响」——那会让用户以为定量没事。
+        # 也不能说「这个峰是背景」——样品里确实有个漂亮的真峰。
+        # 唯一诚实的说法是：**两样都有，峰面积里掺了背景**。
+        #
+        # 🚨 它有两种来源，措辞必须分开（2026-12-25 扩大验证时发现）
+        # ------------------------------------------------------
+        #   s_full=False  峰太弱，两端够不到 5e5 的门槛 → 「两端落回基线」
+        #   s_full=True   峰太大，两端被抬起的基底顶过了门槛
+        #                 （实测 m/z 114.0664：基底 1.5e6 + 峰顶 1.0e9）
+        #                 → 不能说「两端落回基线」，那是假的
+        #
+        # 分界看峰值比：超过空白 3 倍才算真峰，所以 ratio 大说明
+        # 样品里有独立成分；ratio 小说明样品只是背景本身。
+        _si2 = float(cmp.get("sample_imax") or 0.0)
+        _r2 = (_si2 / bi) if bi > 0 else 0.0
+        if cmp.get("sample_full_rt"):
+            out = [
+                f"对比过空白进样：空白里这个 m/z 贯穿全程"
+                f"（{bd*100:.0f}% 扫描、两端 {bl:.1e}），"
+                f"说明这条背景确实存在。样品里这里有一个高得多的峰"
+                f"（峰顶 {_si2:.1e}，是空白的 {_r2:.0f} 倍）—— "
+                f"背景垫在峰底下，被盖住了，峰形上因此看不出来。",
+                "所以这个峰的峰面积里**含有背景那部分**，低浓度样品上"
+                "尤其明显。要准确定量得把它扣掉，但这是数据处理的事，"
+                "软件不替你改数值。",
+            ]
+        else:
+            out = [
+                f"对比过空白进样：空白里这个 m/z 贯穿全程"
+                f"（{bd*100:.0f}% 扫描、两端 {bl:.1e}），"
+                f"说明这条背景确实存在。但样品在这里是一个集中的真峰"
+                f"（峰顶 {sl:.1e}，两端落回基线）—— 背景被真峰盖住了，"
+                f"峰形上因此看不出来。",
+                "所以这个峰的峰面积里**含有背景那部分**，低浓度样品上"
+                "尤其明显。要准确定量得把它扣掉，但这是数据处理的事，"
+                "软件不替你改数值。",
+            ]
+        return out, "⚠ 背景与真峰叠在同一个 m/z"
 
     if st == "no_info":
         out = [
@@ -1495,7 +1786,14 @@ def diagnose(path: str, mz: float, tol_da: float = 0.0007,
             # 只有真的给出信息的比对才算实测证据。
             # incomparable 明确是「作废」，不能算 —— 否则界面会把
             # 一次失败的比对标成「已查过空白」，正好反了。
-            if cmp.get("state") in ("confirm", "overturn"):
+            #
+            # 🚨 under_peak 也算实测（2026-12-25）
+            # ---------------------------------
+            # 「空白里有背景、样品这里是真峰」这个结论同样是拿空白
+            # 实测出来的 —— 它说的是「峰面积里掺了背景」，不是推断。
+            # 标成 inferred 会让界面把它降格成「只有形状推断」，
+            # 而形状推断恰恰看不出这件事（真峰把背景盖住了）。
+            if cmp.get("state") in ("confirm", "overturn", "under_peak"):
                 result["evidence"] = "measured"
 
             # 🚨 清理和实测结论冲突的句子（2026-12-25 真实数据跑出来的）
@@ -1615,8 +1913,19 @@ def _apply_blank_verdict(result: dict, cmp: dict) -> None:
     """
     st = cmp.get("state")
     if st == "confirm":
-        result["verdict"] = "pollute"
-        result["confidence"] = "high"
+        # 🚨 样品侧是死体积峰（early）时，不要提成 pollute（2026-12-25）
+        # -------------------------------------------------------
+        # 实测 m/z 100.0759：样品峰在 0.06 min（死体积），空白峰在
+        # 0.95 min（梯度末尾），两边都铺满全程所以判 confirm。
+        # 「这个 m/z 来自系统不是样品」这个大方向没错，但 early 的
+        # 语义是「随死体积流出」，它本身已经解释了这个信号 ——
+        # 提成 pollute 会让界面把标题写成「确认为背景」，而该查的
+        # 其实是进样溶剂。停在 early、把空白结论挂在理由里更准。
+        if result.get("verdict") == "early":
+            result["confidence"] = "high"
+        else:
+            result["verdict"] = "pollute"
+            result["confidence"] = "high"
         result["blank_confirmed"] = True
         result["blank_overturned"] = False
     elif st == "overturn":
@@ -1629,8 +1938,18 @@ def _apply_blank_verdict(result: dict, cmp: dict) -> None:
         # incomparable 也走这里 —— 条件不同就一个结论都不改。
         # 用两套不同色谱条件的数据去「确认」或「推翻」一件事，
         # 得到的是方法差异，不是背景的有无。
+        #
+        # 🚨 under_peak 也走这里，但理由不同（2026-12-25）
+        # ------------------------------------------
+        # 「背景 + 真峰叠加」的情况下，样品这个峰本身是真的 ——
+        # 形状判据给它的 verdict（通常是 pass）没错，不该因为
+        # 空白里有背景就把它打成污染。空白提供的信息是
+        # 「峰面积里掺了背景」，那是定量层面的事，不是定性层面的。
+        # 所以判定不动，只靠下面这两个标记和文案去表达。
         result["blank_confirmed"] = False
         result["blank_overturned"] = False
+        if st == "under_peak":
+            result["blank_under_peak"] = True
 
 
 # 常见重复单元的中文说法（界面上写「PEG 系列」比写
@@ -1839,14 +2158,49 @@ def _selftest() -> str:
             "空白里也有这个信号时，判定没有从 suspect 提到 pollute —— "
             f"得到 {_fake2['verdict']}。实测证据没被采信。")
 
-    # 样品不贯穿、空白贯穿 → irrelevant，且不能改动判定
+    # 🚨 空白贯穿 + 样品不贯穿：要分「有真峰」和「压根没信号」两种
+    # ------------------------------------------------------------------
+    # 2026-12-25 用同批真实数据（testdata/same）跑出来的修正。
+    #
+    # 原来这一支一律判 irrelevant（「背景存在，只是没污染到这个 m/z」）。
+    # 实测反例 m/z 72.0809：
+    #     样品 [       █            ] 一个干净单峰，两端只有峰值的 0.9%
+    #     空白 [█▆▅▅▄▃▂▃▃▂▂▂▂▁▁▁▁▁▁▁] 全程铺满
+    # 样品不是没信号，而是**有个真峰**，只是浓度低、两端 1.8e5
+    # 够不到 5e5 的绝对门槛，所以 full_rt=False。
+    # 判 irrelevant 会告诉用户「这跟你无关」，而背景明明就在这个 m/z 上，
+    # 峰面积里掺着它 —— 用户会照常用这个峰定量。
+    #
+    # 所以现在拆成两支：
+    #   under_peak  样品这里有集中的真峰 → 背景 + 真峰叠加，定量要当心
+    #   irrelevant  样品里根本没有信号 → 背景确实没波及这一档
     r_s2 = judge(make_eic(noisy_pts), hits=[])
     r_b2 = judge(make_eic(full_pts), hits=[])
     cmp_irr = compare_blank(make_eic(noisy_pts), make_eic(full_pts), r_s2, r_b2)
-    if cmp_irr["state"] != "irrelevant":
+    if cmp_irr["state"] != "under_peak":
         raise RuntimeError(
-            "空白贯穿但样品不贯穿，应该判 irrelevant —— "
-            f"得到 {cmp_irr['state']}")
+            "空白贯穿、样品里是集中真峰，应该判 under_peak（背景与真峰叠加）"
+            f" —— 得到 {cmp_irr['state']}。判成 irrelevant 会让人以为"
+            "这个 m/z 跟背景无关，峰面积里的背景就漏掉了。")
+
+    # 反面对照：样品里**根本没有信号**（不是有峰，也不是有基线）→ irrelevant
+    # ⚠️ 造数据要小心：平坦基线会被 judge 判成 full_rt（全程有响应），
+    #    那走的是 confirm 分支，验不到 irrelevant。
+    #    必须是「样品这个 m/z 真的什么都没有」才算背景没波及这一档。
+    r_s3 = judge(make_eic([]), hits=[])
+    cmp_flat = compare_blank(make_eic([]), make_eic(full_pts),
+                             r_s3, r_b2)
+    if cmp_flat["state"] != "irrelevant":
+        raise RuntimeError(
+            "样品里完全没有这个 m/z 的信号时，应判 irrelevant —— "
+            f"得到 {cmp_flat['state']}")
+    # 而且 irrelevant 不许改判定（背景没波及，形状推断照旧有效）
+    _fake3 = {"verdict": "pass", "confidence": "low"}
+    _apply_blank_verdict(_fake3, cmp_flat)
+    if _fake3["verdict"] != "pass":
+        raise RuntimeError(
+            "irrelevant 时不该改判定 —— "
+            f"得到 {_fake3['verdict']}")
 
     # 空白里完全没信号 → overturn（这是很强的否定证据，不是「没信息」）
     _empty = {"points": [], "n_scans": 0, "n_hit": 0, "rt_min": 0.0,
@@ -1933,11 +2287,56 @@ def _selftest() -> str:
             "条件相同的两份数据被判成不可比 —— 闸门过严"
             f"（{_compat2['reasons']}）")
 
+    # ── under_peak：空白贯穿 + 样品是集中真峰（2026-12-25）──────────
+    # 这是「背景与真峰叠在同一个 m/z」的情形，必须和 irrelevant 分开。
+    _full_b = _eic_span(12.0, n=100)
+    _npts = len(_full_b["points"])
+    _peak_pts = []
+    for _i, (_rt, _v) in enumerate(_full_b["points"]):
+        _x = _i / (_npts - 1)
+        # 样品：两端只有 1e5（够不到 5e5），中段一个窄峰 3e7
+        _peak_pts.append((_rt, 1e5 + 3e7 * max(
+            0.0, 1.0 - abs(_x - 0.45) / 0.04)))
+    _e_peak = {
+        "points": _peak_pts, "n_scans": _npts,
+        "n_hit": sum(1 for _, v in _peak_pts if v > 0),
+        "rt_min": 0.0, "rt_max": 12.0, "rt_span": 12.0,
+        "rt_first": 0.0, "rt_last": 12.0,
+        "int_max": max(v for _, v in _peak_pts), "rt_at_max": 5.4,
+    }
+    _cmp_up = compare_blank(_e_peak, _full_b,
+                            judge(_e_peak, hits=[]), judge(_full_b, hits=[]))
+    if _cmp_up["state"] != "under_peak":
+        raise RuntimeError(
+            f"空白贯穿 + 样品是集中真峰没判成 under_peak（得到 "
+            f"{_cmp_up['state']}）—— 背景与真峰叠加的情形会漏掉")
+
+    # ── via=level：样品侧没贯穿，但峰值没超过空白 3 倍 ─────────────
+    _sup_pts = []
+    for _i, (_rt, _v) in enumerate(_full_b["points"]):
+        _x = _i / (_npts - 1)
+        # 样品：两端是空白的 60%，中段掉到 0（模拟基质抑制）
+        _sup_pts.append((_rt, 0.0 if 0.25 <= _x <= 0.75 else _v * 0.6))
+    _e_sup = {
+        "points": _sup_pts, "n_scans": _npts,
+        "n_hit": sum(1 for _, v in _sup_pts if v > 0),
+        "rt_min": 0.0, "rt_max": 12.0, "rt_span": 12.0,
+        "rt_first": 0.0, "rt_last": 12.0,
+        "int_max": max(v for _, v in _sup_pts), "rt_at_max": 0.0,
+    }
+    _cmp_sup = compare_blank(_e_sup, _full_b,
+                             judge(_e_sup, hits=[]), judge(_full_b, hits=[]))
+    if _cmp_sup["state"] != "confirm" or _cmp_sup.get("confirm_via") != "level":
+        raise RuntimeError(
+            f"样品被基质抑制、峰值没超过空白，应判 confirm(via=level)，"
+            f"得到 {_cmp_sup['state']}/via={_cmp_sup.get('confirm_via')!r}")
+
     return (f"污染型 {r1['score']:.0f} 分判污染；"
             f"真实型 {r2['score']:.0f} 分判真实；"
             f"梯度跟随型 {r3['score']:.0f} 分判污染；"
             f"全RT型 {r4['score']:.0f} 分判污染；"
             f"弱背景 8e5 也抓到（噪底型正确排除）；"
-            f"空白比对四态都对（确认/推翻/无关/无信息）；"
+            f"空白比对六态都对（确认/推翻/无关/背景叠真峰/无信息/不可比）；"
+            f"确认的两条路（形状/强度）都通；"
             f"条件不同的空白会被挡下")
 

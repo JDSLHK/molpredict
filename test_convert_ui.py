@@ -274,65 +274,6 @@ def test_dialog_state(app):
     shutil.rmtree(newdir, ignore_errors=True)
 
 
-def test_file_label(app):
-    """顶部文件名标签：不能截断，也不能把样品和空白显示成同一个名字。
-
-    🚨 这个测试守的是什么（2026-12-25）
-    --------------------------------
-    加了空白通道之后，顶部有两行文件标签。两个问题都是实测出来的：
-
-    ① 「未选文件（只按质量推断）」字宽 144px，标签固定 140px ——
-       末尾两个字符被裁掉，界面上那句话看着像没写完。
-    ② 中间截断把样品和空白的**唯一区别**截掉了。同批次的文件名
-       两头都一样（批次头 + 极性尾），只差中间一小段：
-           009-D1B-A3-RA187_QC-1_POS.mzML
-           009-D1B-A3-RA187_Blk_01_POS.mzML
-       两者都显示成「009-D1B-A3-RA…1_POS.mzML」，用户会以为
-       选了两份同样的文件 —— 而这两份恰恰是要互相比对的。
-    """
-    from PySide6.QtWidgets import QLabel
-
-    win = A.MainWindow()
-    win.show()
-    app.processEvents()
-
-    # ① 占位文本必须放得下
-    for tag, lab in (("样品", win.file_label), ("空白", win.blank_label)):
-        txt = lab.text()
-        need = lab.fontMetrics().horizontalAdvance(txt)
-        ok(f"{tag}标签的占位文字没被截断",
-           need <= lab.width(),
-           f"字宽 {need}px / 标签 {lab.width()}px")
-
-    # ② 样品和空白必须显示成不同的名字
-    name_lab = QLabel()
-    A._show_name(name_lab, "009-D1B-A3-RA187_QC-1_POS.mzML",
-                 "009-D1B-A3-RA187_QC-1_POS.mzML", "")
-    sample_shown = name_lab.text()
-    A._show_name(name_lab, "009-D1B-A3-RA187_Blk_01_POS.mzML",
-                 "009-D1B-A3-RA187_Blk_01_POS.mzML", "")
-    blank_shown = name_lab.text()
-
-    ok("样品和空白的标签显示得不一样",
-       sample_shown != blank_shown,
-       f"样品「{sample_shown}」／空白「{blank_shown}」")
-    ok("样品标签里还看得出 QC",
-       "QC" in sample_shown.upper() or "qc" in sample_shown.lower(),
-       sample_shown)
-    ok("空白标签里还看得出 Blk",
-       "blk" in blank_shown.lower() or "ulk" in blank_shown.lower(),
-       blank_shown)
-    ok("截断后的长度不超过 24 字符",
-       len(sample_shown) <= 24 and len(blank_shown) <= 24,
-       f"{len(sample_shown)} / {len(blank_shown)}")
-
-    # ③ 短文件名不该被截
-    A._show_name(name_lab, "a.mzML", "a.mzML", "")
-    ok("短文件名原样显示", name_lab.text() == "a.mzML", name_lab.text())
-
-    win.close()
-
-
 def test_flow_wiring(app):
     """把两个对话框换成自动确认的替身，验证最终传给索引的是 mzML。"""
     print("\n[4] 流程串联：确认框 → 转换 → 索引")
@@ -444,7 +385,6 @@ def main():
     test_fail_real(app)
     test_flow_wiring(app)
     test_dialog_state(app)
-    test_file_label(app)
 
     fails = [n for n, good, _ in results if not good]
     print("\n" + "=" * 60)

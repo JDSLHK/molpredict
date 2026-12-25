@@ -1,20 +1,11 @@
 # 构建产物
 build/
 dist/
-# 换个目录构建时用的（2026-12-24：dist/ 里有旧产物要保留对照，
-# 就不能让 PyInstaller 去删它，改用 --distpath 指定新目录）
+# 换目录构建时用的（避免删掉 dist/ 里正在用的旧版）
+build_v*/
+dist_v*/
 build_new/
 dist_new/
-build_v112/
-dist_v112/
-build_v112b/
-dist_v112b/
-build_v113/
-dist_v113/
-build_v114/
-dist_v114/
-build_v115/
-dist_v115/
 
 # Python
 __pycache__/
@@ -71,20 +62,17 @@ _old_dist/
 # 发布包（走 GitHub Releases，不进库）
 MolPredict-v*-win64.zip
 
-# 界面截图脚本与产物（本地验证用）
+# 归档的旧发布包（167 MB，走 GitHub Releases，不进库）
+archive/peak-quality/builds/*.zip
+
+# 界面调试与验证脚本（本地用，不属于项目内容）
+# ⚠️ 归档目录里的验证脚本要进库 —— 它们是那套判据的实测依据，
+#    重现结论全靠它们。所以在 archive/ 下用 ! 反向排除。
 _shot_*.py
 _shot_*.png
-_verify_blank_e2e.py
 _probe_*.py
-build_v116/
-dist_v116/
+_verify_*.py
 _pack_zip.py
-_probe_topbar.py
-_probe_width.py
-_probe_1296.py
-_probe_dpi.py
-_probe_html.py
-_verify_bold.py
-_verify_label.py
 _zoom_card*.png
-_shot_*_zoom.png
+_shots/
+!archive/peak-quality/verify/*.py

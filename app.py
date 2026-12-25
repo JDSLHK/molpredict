@@ -58,90 +58,22 @@ RELIABILITY_LABEL = {"high": "高可信", "medium": "中等", "low": "低可信"
 RELIABILITY_COLOR = {"high": C_HIGH, "medium": C_MED, "low": C_LOW}
 RELIABILITY_BG    = {"high": C_HIGH_BG, "medium": C_MED_BG, "low": C_LOW_BG}
 
-# 污染诊断卡片的配色与标题（2026-12-24）
-# 四档的用色刻意和「可信度」区分开：
-#   污染    橙红（警示，但不是错误红 —— 这不是程序出错，是数据本身脏）
-#   可疑    琥珀（提醒看一眼，不必紧张）
-#   死体积  蓝灰（不是"脏"，是"位置不对"，性质不同，用不同颜色）
-#   正常    绿（可以放心往下看分子式）
-# 标题不用「污染 / 非污染」这种二元说法，因为判定本来就有不确定档。
-POLLUTE_STYLE = {
-    "pollution": ("#c2410c", "#fff7ed", "⚠ 这个峰可能是背景污染"),
-    "suspect":   ("#a16207", "#fffbeb", "? 这个峰有些可疑"),
-    "early":     ("#1d4ed8", "#eff6ff", "↓ 这个峰可能没在柱上保留"),
-    "pass":      ("#15803d", "#f0fdf4", "✓ 不像背景污染"),
-}
-
 FONT_UI   = "Microsoft YaHei UI"
 FONT_MONO = "Consolas"
-
-
-def _show_name(label, path: str, readable: str, placeholder: str,
-               width: int = 24):
-    """把文件名塞进顶部那个窄标签，过长就中间截断。
-
-    ⚠️ 为什么截**中间**而不是尾部（2026-12-25）
-    ------------------------------------
-    采集软件给的文件名往往前段是批次、后段才是关键信息：
-        「009-D1B-A3-RA187_QC_1_POS.mzML」
-    截尾部会剩下「009-D1B-A3-RA187_QC…」，看不出是 POS 还是 NEG；
-    截中间能同时保住批次头和极性尾。LC-MS 数据一份文件动辄几十个
-    字符，这里只能取最省地方又最可辨认的截法。
-
-    🚨 双通道下还要保住「样品 vs 空白」的差别（2026-12-25）
-    ------------------------------------------------
-    上面那个截法在**单通道**时够用，但加了空白通道就出问题了 ——
-    同批次的样品和空白文件名只差中间一小段：
-        009-D1B-A3-RA187_QC-1_POS.mzML
-        009-D1B-A3-RA187_Blk_01_POS.mzML
-    两头都一样（批次头 + 极性尾），截中间正好把唯一的区别
-    （QC-1 / Blk_01）截掉，两个标签显示成同一个字符串。
-    用户会以为选了两个同样的文件，而这两份恰恰是要对比的。
-
-    所以改成：中间截断之后如果丢了区别，就退化成「尾部保留」——
-    尾部能保住 QC-1 / Blk_01 这种真正的区分段。
-    """
-    name = os.path.basename(path)
-    if len(name) > width:
-        keep = width - 1
-        head = keep // 2 + 2
-        tail = keep - head
-        mid = name[:head] + "…" + (name[-tail:] if tail > 0 else "")
-        # 中间截断把原名的「中段」整段丢了。这里判断：如果中段里含有
-        # 区分性片段（样品/空白文件名通常只在这一段不同），就改用
-        # 保留尾部的截法 —— 尾部至少能留下 QC-1 / Blk_01 这类词。
-        dropped = name[head:len(name) - tail] if tail > 0 else name[head:]
-        _markers = ("qc", "blk", "blank", "sample", "std", "mix", "pool")
-        if any(m in dropped.lower() for m in _markers) and tail > 0:
-            # 保留 3 字符批次头（「009」），够认出是哪一批，
-            # 剩下的宽度全给尾部 —— 区分段（QC-1 / Blk_01）在尾部。
-            name = name[:3] + "…" + name[-(width - 4):]
-        else:
-            name = mid
-    label.setText(name)
-    label.setToolTip(
-        path if readable == path
-        else f"{path}\n（读取的是转换后的 {os.path.basename(readable)}）"
-    )
 
 
 # ── 后台线程：分析 ────────────────────────────────────────────────
 class AnalyzeWorker(QThread):
     done = Signal(dict)
     failed = Signal(str)
-    # 分阶段报给状态栏。污染诊断要再扫一遍 MS1（提 EIC），
-    # 这一趟在成熟数据上也要 1~3 秒，不给提示用户会以为卡住了。
-    stage = Signal(str)
 
-    def __init__(self, mz, path, polarity, adduct, ppm, blank_path=""):
+    def __init__(self, mz, path, polarity, adduct, ppm):
         super().__init__()
         self.mz = mz
         self.path = path
         self.polarity = polarity
         self.adduct = adduct
         self.ppm = ppm
-        # 空白通道（2026-12-25）。空串 = 没给空白，诊断只做形状推断。
-        self.blank_path = blank_path
 
     def run(self):
         try:
@@ -156,31 +88,6 @@ class AnalyzeWorker(QThread):
                     self.mz, self.polarity,
                     adduct=self.adduct, ppm=self.ppm,
                 )
-
-            # ── 污染诊断（2026-12-24）───────────────────────────────
-            # 🚨 为什么放在分子式推完之后、交给界面之前
-            # --------------------------------------------
-            # 诊断要独立地扫一遍 MS1 把 EIC 提出来，和推分子式
-            # 用的是同一份索引但不同的问题：推分子式问「最强那一针
-            # 的精确质量是多少」，诊断问「这个 m/z 在整条时间轴上
-            # 怎么分布」。两件事没有依赖，串行只是为了不抢内存。
-            #
-            # ⚠️ 失败必须吞掉，不能连累主结果。
-            # 污染诊断是「附加情报」，不是「必需工序」——
-            # 提取 EIC 在极少数文件上可能失败（比如一张 MS1 都没有），
-            # 那种情况下用户还是该看到分子式候选，只是少一张卡片。
-            if self.path:
-                try:
-                    import pollution
-                    self.stage.emit(f"正在检查 m/z {self.mz:.4f} 是不是背景污染…")
-                    res["_pollution"] = pollution.diagnose(
-                        self.path, self.mz, mode=self.polarity,
-                        blank_path=self.blank_path,
-                        progress=lambda frac, text: self.stage.emit(text),
-                    )
-                except Exception:
-                    res["_pollution"] = None
-
             self.done.emit(res)
         except Exception:
             self.failed.emit(traceback.format_exc())
@@ -269,37 +176,6 @@ def _esc(s):
     """
     return (str(s).replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;"))
-
-
-def _md_bold(html: str) -> str:
-    """把理由文字里的 **重点** 转成 <b>。
-
-    🚨 为什么需要这个（2026-12-25 截图发现）
-    ------------------------------------
-    pollution.py 里的理由文案是照着 README / 变更日志的写法写的，
-    用 `**不依赖保留行为**` 标重点 —— 那在 Markdown 里是对的，
-    但 QLabel 只认 HTML，于是界面上原样显示了两个星号：
-        「说明这个信号**不依赖保留行为**」
-
-    「背景和真峰可能叠在**同一个 m/z** 上」这句尤其明显，
-    它是这条判据的根本局限，本该最醒目，结果变成了符号噪音。
-
-    两条出路：改 pollution.py 的文案（20 多处，且那些文字在
-    测试里是按原文匹配的），或者在这里统一转一次。
-    选后者：文案模块保持可读的 Markdown，界面负责渲染 ——
-    这也是为什么 _selftest 里的措辞断言能直接用中文片段匹配。
-
-    ⚠️ 必须在 _esc 之后调用：先转义 HTML，再把 ** 换成 <b>。
-       顺序反了的话，用户数据里的字面 `**` 也会被当成加粗。
-    """
-    # 成对的 **...** 换成 <b>...</b>，不成对的保持原样（避免吃掉字符）
-    parts = html.split("**")
-    if len(parts) % 2 == 0:
-        return html          # 星号个数是奇数，不成对，不动
-    out = [parts[0]]
-    for i, seg in enumerate(parts[1:]):
-        out.append(("<b>" if i % 2 == 0 else "</b>") + seg)
-    return "".join(out)
 
 
 def fit_wrapped(label):
@@ -508,44 +384,11 @@ class ScoreBoard(QWidget):
     def __init__(self):
         super().__init__()
         self.grade: dict = {}
-        # 🚨 屏蔽状态（2026-12-24）
-        # -------------------------
-        # 判成污染/死体积峰时，这个分数本身没有意义 —— 它是在
-        # 「假设这是样品成分」的前提下算出来的。继续把 36 分大喇喇地
-        # 摆在最上面，用户会以为这是"可信度 36%"，然后困惑于
-        # 下面为什么写着「可能是背景污染」。
-        #
-        # 所以给一个屏蔽态：不显示分数，只显示一句为什么不算。
-        # 不是把分数藏起来骗人，是**这个分数在这个语境下没有定义**。
-        self.blocked: str = ""
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(self.HEAD_H + self.ROW_H * 3 + 10)
 
     def set_grade(self, grade: dict | None):
         self.grade = grade or {}
-        self.update()
-
-    def set_blocked(self, reason: str = ""):
-        """屏蔽评分显示。
-
-        reason 为空表示恢复显示；非空则只画这段话，不画分数。
-        文字里要讲清「为什么这里没有分数」，不是简单地说"无数据"。
-
-        ⚠️ 屏蔽时把高度收起来（2026-12-24 看截图调）
-        -----------------------------------------
-        固定高度是给「大分数 + 三条分条」留的。屏蔽态只有几行字，
-        不收缩的话下面会空出一大片，看着像加载失败。
-        用 sizeHint 让布局自己算 —— 但 QWidget 的默认 sizeHint 不可靠，
-        所以显式 setFixedHeight。
-        """
-        self.blocked = reason or ""
-        if self.blocked:
-            # 按字数估行数：卡片宽约 300px，中文字号 9pt ≈ 每行 24 字
-            n_lines = sum(max(1, len(seg) // 22 + 1)
-                          for seg in self.blocked.split("\n"))
-            self.setFixedHeight(max(96, 16 + n_lines * 20))
-        else:
-            self.setFixedHeight(self.HEAD_H + self.ROW_H * 3 + 10)
         self.update()
 
     # 三行的定义：（键, 标签, 说明）
@@ -575,15 +418,6 @@ class ScoreBoard(QWidget):
         p.fillRect(self.rect(), QColor(CARD))
 
         g = self.grade
-        # 屏蔽态优先：污染/死体积峰不给分
-        if self.blocked:
-            p.setPen(QColor(MUTED))
-            p.setFont(QFont(FONT_UI, 9))
-            p.drawText(self.rect().adjusted(4, 0, -4, 0),
-                       Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
-                       self.blocked)
-            return
-
         if not g.get("available"):
             p.setPen(QColor(MUTED))
             p.setFont(QFont(FONT_UI, 9))
@@ -1522,11 +1356,6 @@ class MainWindow(QMainWindow):
         # .raw 转换后是 mzML，两者不同。分析时必须用这个，不能用 file_path ——
         # 否则 solve.py 深处的 ensure_readable 会按默认目录重新找产物。
         self.readable_path: str = ""
-        # 空白通道（2026-12-25）
-        # 🚨 空白不是必选项，也不影响分子式推断 —— 它只给污染诊断
-        # 提供一条实测证据。没选的时候，诊断退回纯形状推断。
-        self.blank_path: str = ""
-        self.blank_readable: str = ""
         self.result: dict | None = None
         self.worker: AnalyzeWorker | None = None
         self.warmer: IndexWarmer | None = None
@@ -1613,7 +1442,7 @@ class MainWindow(QMainWindow):
         tl.setAlignment(sub, Qt.AlignBottom)
         tl.setAlignment(title, Qt.AlignBottom)
         h.addWidget(tbox)
-        h.addSpacing(12)
+        h.addSpacing(18)
 
         h.addWidget(QLabel("m/z"))
         self.mz_edit = QLineEdit()
@@ -1624,10 +1453,7 @@ class MainWindow(QMainWindow):
         # 看着像首位被裁掉了。加上「例」字，光标落在「例」前面，
         # 即使叠上也一眼能看出那是提示而不是真实输入。
         self.mz_edit.setPlaceholderText("例 317.0564")
-        # 132 → 124（2026-12-25）：把 8px 让给文件名标签。
-        # 最长的实际输入是 8 位（「114.0662」），字体宽约 62px，
-        # 124 仍有一倍余量。
-        self.mz_edit.setFixedWidth(124)
+        self.mz_edit.setFixedWidth(150)
         self.mz_edit.setObjectName("mzEdit")
         self.mz_edit.returnPressed.connect(self._on_analyze)
         h.addWidget(self.mz_edit)
@@ -1643,51 +1469,31 @@ class MainWindow(QMainWindow):
         h.addWidget(self.rb_pos)
         h.addWidget(self.rb_neg)
 
-        # ── 两个文件通道：样品 + 空白（2026-12-25）──────────────────
-        # 🚨 为什么不做成「一个按钮 + 一个可选的第二个文件」
-        # ------------------------------------------------
-        # 泰哥的原话：「选择文件的时候提供 2 个通道，1 个是样品通道，
-        # 1 个是 blank 通道，这两个都不是必选项，尤其是 blank。」
-        #
-        # 分成两个并列通道，是因为它们的**角色不同**，不是主次关系：
-        # 样品 = 要分析的对象，空白 = 用来对照的证据。做成「主文件 + 附加
-        # 文件」的话，用户会以为空白是给样品服务的补丁，容易在换样品时
-        # 忘了换空白 —— 那正好是最容易出错的地方（拿 A 批的空白去对比
-        # B 批的样品，结论一定是错的，而且看不出来）。
-        # 两个并列通道 + 各自独立清除，用户换任何一个都得自己动手，
-        # 这个「必须动手」本身就是一次提醒。
-        #
-        # ⚠️ 顶部空间不够（2026-12-25）
-        # ------------------------
-        # 原来一行放了标题、m/z、极性、文件、加合物、ppm、分析按钮，
-        # 再加一个通道会挤到看不见。所以文件这块收成一个竖向的
-        # 双行小面板，只占一列的宽度。
-        filebox = QWidget()
-        fv = QVBoxLayout(filebox)
-        fv.setContentsMargins(0, 0, 0, 0)
-        fv.setSpacing(2)
+        h.addSpacing(18)
+        self.file_btn = QPushButton("选择文件…")
+        self.file_btn.setObjectName("ghostBtn")
+        self.file_btn.clicked.connect(self._on_pick_file)
+        h.addWidget(self.file_btn)
 
-        self.file_btn, self.file_label, self.clear_btn = self._file_row(
-            fv, "样品", "选样品…", self._on_pick_file,
-            placeholder="未选文件（只按质量推断）")
-        self.blank_btn, self.blank_label, self.blank_clear = self._file_row(
-            fv, "空白", "选空白…", self._on_pick_blank,
-            placeholder="未选（不做空白比对）")
-        h.addWidget(filebox)
+        self.file_label = QLabel("未选文件（只按质量推断）")
+        self.file_label.setObjectName("fileLabel")
+        self.file_label.setMinimumWidth(200)
+        h.addWidget(self.file_label)
+
+        self.clear_btn = QToolButton()
+        self.clear_btn.setText("✕")
+        self.clear_btn.setToolTip("清除已选文件")
+        self.clear_btn.setObjectName("clearBtn")
+        self.clear_btn.clicked.connect(self._on_clear_file)
+        self.clear_btn.hide()
+        h.addWidget(self.clear_btn)
 
         h.addStretch(1)
 
         # 高级：加合物 + ppm
         h.addWidget(QLabel("加合物"))
         self.adduct_box = QComboBox()
-        # 🚨 150 → 110（2026-12-25 双通道加进来之后）
-        # ----------------------------------------
-        # 加了空白通道后顶部需要 1320px，而窗口宽 1180 —— 差 140px，
-        # 结果是「样品」「空白」两个标签被挤成竖排（截图里就是
-        # 「样/品」上下两行）。实测最长的加合物是 `[M+NH4]+`（8 字符），
-        # sizeHint 只要 97px，150 是白留的 53px。
-        # 收紧到 110 之后 sizeHint 仍有富余，且两行文件通道能摆平。
-        self.adduct_box.setFixedWidth(110)
+        self.adduct_box.setFixedWidth(150)
         h.addWidget(self.adduct_box)
 
         h.addSpacing(6)
@@ -1713,64 +1519,6 @@ class MainWindow(QMainWindow):
 
         self._on_polarity_changed()
         return bar
-
-    def _file_row(self, parent_layout, tag, btn_text, on_click,
-                  placeholder=""):
-        """造一行「标签 + 按钮 + 文件名 + 清除」。
-
-        样品和空白两个通道长得一样，所以抽出来 —— 但它们的**角色不同**，
-        所以按钮文字、占位文字、状态各自独立。返回 (按钮, 文件名标签, 清除按钮)。
-
-        ⚠️ 文件名标签设了固定宽度而不是最小宽度（2026-12-25）
-        ------------------------------------------------
-        两行并排时如果每行都按内容撑开，上下两行的文件名长度不一样，
-        标签宽度就不一样，「样品」「空白」两个前缀会对不齐 —— 看着像
-        两套没做完的控件。固定宽度让两行右侧严格对齐。
-        """
-        row = QWidget()
-        rl = QHBoxLayout(row)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.setSpacing(6)
-
-        lab = QLabel(tag)
-        lab.setObjectName("fileTag")
-        lab.setFixedWidth(30)
-        # 🚨 必须显式关掉换行机会（2026-12-25）
-        # ---------------------------------
-        # 顶部空间不够时，QLabel 会把「样品」折成「样 / 品」两行 ——
-        # 截图里就是这样，两个通道的前缀各自竖着排，整行高度被撑到
-        # 84px，看着像排版坏了。setFixedWidth(30) 只管宽度不管换行，
-        # 「样品」两个汉字在 30px 里本来就够（各 12px），只有在整体
-        # 被压缩时才会折。所以把最小宽度也钉死，让它宁可被裁也不折。
-        lab.setMinimumWidth(30)
-        rl.addWidget(lab, 0)
-
-        btn = QPushButton(btn_text)
-        btn.setObjectName("ghostBtn")
-        btn.clicked.connect(on_click)
-        rl.addWidget(btn)
-
-        name = QLabel(placeholder)
-        name.setObjectName("fileLabel")
-        # 140 → 148（2026-12-25）
-        # 「未选文件（只按质量推断）」实测字宽 144px，固定 140 会把
-        # 末尾「断）」两个字符裁掉一半 —— 截图里那句看着像没写完。
-        # 加到 148 留 4px 余量。多出来的 8px 从 mz 输入框
-        # （132→124，8 位 m/z 仍够）匀过来，总宽不变。
-        name.setFixedWidth(148)
-        rl.addWidget(name)
-
-        clr = QToolButton()
-        clr.setText("✕")
-        clr.setToolTip(f"清除已选的{tag}文件")
-        clr.setObjectName("clearBtn")
-        clr.hide()
-        clr.clicked.connect(
-            self._on_clear_file if tag == "样品" else self._on_clear_blank)
-        rl.addWidget(clr)
-
-        parent_layout.addWidget(row)
-        return btn, name, clr
 
     def _build_left(self):
         wrap = QWidget()
@@ -1817,34 +1565,6 @@ class MainWindow(QMainWindow):
 
         v.addWidget(self.concl_card)
         self._show_empty_state()
-
-        # —— 污染诊断（2026-12-24 加）——
-        # 放在评分板之后、依据之前：如果这个峰根本就是污染物，
-        # 后面的分子式候选全都没有意义，必须先看到这一条。
-        self.pollute_card = QFrame()
-        self.pollute_card.setObjectName("polluteCard")
-        pv = QVBoxLayout(self.pollute_card)
-        pv.setContentsMargins(14, 11, 14, 11)
-        pv.setSpacing(6)
-        self.pollute_title = QLabel("干扰诊断")
-        self.pollute_title.setObjectName("polluteTitle")
-        pv.addWidget(self.pollute_title)
-        self.pollute_body = QLabel("")
-        self.pollute_body.setObjectName("polluteBody")
-        self.pollute_body.setWordWrap(True)
-        self.pollute_body.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        pv.addWidget(self.pollute_body)
-        # 「去干扰库查这个 m/z」的快捷按钮
-        pbtn_row = QHBoxLayout()
-        pbtn_row.setContentsMargins(0, 2, 0, 0)
-        self.pollute_btn = QPushButton("在干扰库里查这个 m/z")
-        self.pollute_btn.setObjectName("ghostBtn")
-        self.pollute_btn.clicked.connect(self._on_query_contaminant)
-        pbtn_row.addWidget(self.pollute_btn)
-        pbtn_row.addStretch(1)
-        pv.addLayout(pbtn_row)
-        self.pollute_card.hide()
-        v.addWidget(self.pollute_card)
 
         # —— 依据摘要 ——
         # 用 QGridLayout 真实控件，不用 QLabel 富文本（见 _render_evidence）
@@ -2322,30 +2042,8 @@ class MainWindow(QMainWindow):
         l5.addWidget(self.raw_out)
         self.tabs.addTab(t5, "完整报告")
 
-        # --- Tab 6 干扰查询（2026-12-24 加）---
-        # 单独一页而不是塞进「候选式」：查干扰和推分子式是两个动作。
-        # 前者可能一天查十几次、不需要选文件，后者要走完整流程。
-        # 混在一起会让本来干净的候选表被一堆非目标杂质搅乱。
-        try:
-            from contaminant_tab import ContaminantTab
-            self.contam_tab = ContaminantTab()
-            self.contam_tab.mz_picked.connect(self._on_mz_picked_from_lib)
-            self.tabs.addTab(self.contam_tab, "干扰查询")
-        except Exception:
-            # 库文件缺失或模块问题时，不要让整个界面起不来
-            self.contam_tab = None
-
         v.addWidget(self.tabs)
         return wrap
-
-    def _on_mz_picked_from_lib(self, mz: float):
-        """在干扰查询页双击某行 → 把 m/z 填进主输入框并切回候选式。"""
-        self.mz_edit.setText(f"{mz:.4f}")
-        self.mz_edit.setFocus()
-        self.mz_edit.selectAll()
-        self.tabs.setCurrentIndex(0)
-        self._set_status(f"已填入 m/z {mz:.4f}。按回车开始分析，"
-                         f"或者先确认这个峰在你的数据里长什么样。")
 
     def _apply_style(self):
         self.setStyleSheet(self._window_style())
@@ -2407,9 +2105,6 @@ class MainWindow(QMainWindow):
             QToolButton#clearBtn:hover {{ color: {C_LOW}; }}
 
             #fileLabel {{ color: {MUTED}; font-size: 9pt; }}
-            /* 两个文件通道的前缀标签（2026-12-25）：要和「m/z」「加合物」
-               这些普通标签区分开 —— 它是这一行的角色名，不是提示语 */
-            #fileTag {{ color: {MUTED}; font-size: 8.5pt; }}
             #status {{ background: {CARD}; border-top: 1px solid {BORDER};
                        color: {MUTED}; padding: 6px 18px; font-size: 8.5pt; }}
 
@@ -2529,47 +2224,22 @@ class MainWindow(QMainWindow):
             )
         self.adduct_box.setCurrentText(solver.DEFAULT_ADDUCT[pol])
 
-    def _pick_and_load(self, title: str) -> tuple[str, str]:
-        """选文件 + 必要时转换，返回 (原始路径, 可读路径)；取消/失败返回 ("", "")。
-
-        🚨 抽出来给样品和空白两个通道共用（2026-12-25）
-        ------------------------------------------
-        .raw 要先转成 mzML 才能读，这条路很长（弹窗确认、进度条、缓存判断）。
-        空白通道如果另写一套，将来改转换逻辑必然只改一处、忘另一处 ——
-        而那种 bug 的表现是「选了 .raw 空白但诊断说空白没信号」，
-        看着像判据坏了，实际是路径没走对。
-
-        两个通道的唯一区别是谁来接收结果，所以只把「选 + 转」抽出来，
-        「存到哪」留在调用方。
-        """
+    def _on_pick_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, title, "",
+            self, "选择质谱数据文件", "",
             "质谱数据 (*.raw *.mzXML *.mzxml *.mzML *.mzml *.wiff);;所有文件 (*)",
         )
         if not path:
-            return "", ""
+            return
         if self._need_convert(path):
             readable = self._convert_with_dialog(path)
             if not readable:
-                return "", ""       # 用户取消 / 转换失败，保持原状态不动
-            return path, readable
-        return path, path
-
-    def _on_pick_file(self):
-        path, readable = self._pick_and_load("选择样品数据文件")
-        if not path:
-            return
-        self._set_file(path, readable)
-        self._warm_index(readable)
-
-    def _on_pick_blank(self):
-        path, readable = self._pick_and_load("选择空白进样数据文件")
-        if not path:
-            return
-        self._set_blank(path, readable)
-        self._set_status(
-            "已选空白。分析时会拿同一个 m/z 去空白里查一遍 —— "
-            "空白里也有这个信号，就说明它不来自样品。")
+                return       # 用户取消 / 转换失败，保持原状态不动
+            self._set_file(path, readable)
+            self._warm_index(readable)
+        else:
+            self._set_file(path, path)
+            self._warm_index(path)
 
     @staticmethod
     def _need_convert(path: str) -> bool:
@@ -2660,8 +2330,12 @@ class MainWindow(QMainWindow):
     def _set_file(self, path: str, readable: str = ""):
         self.file_path = path
         self.readable_path = readable or path
-        _show_name(self.file_label, path, self.readable_path,
-                   "未选文件（只按质量推断）")
+        name = os.path.basename(path)
+        self.file_label.setText(name if len(name) <= 32 else name[:29] + "…")
+        self.file_label.setToolTip(
+            path if self.readable_path == path
+            else f"{path}\n（读取的是转换后的 {os.path.basename(self.readable_path)}）"
+        )
         self.clear_btn.show()
 
     def _on_clear_file(self):
@@ -2671,21 +2345,6 @@ class MainWindow(QMainWindow):
         self.file_label.setToolTip("")
         self.clear_btn.hide()
         self._set_status("已清除文件。现在只用 m/z 推断 —— 质量大的话结果很不靠谱。")
-
-    def _set_blank(self, path: str, readable: str = ""):
-        self.blank_path = path
-        self.blank_readable = readable or path
-        _show_name(self.blank_label, path, self.blank_readable,
-                   "未选（不做空白比对）")
-        self.blank_clear.show()
-
-    def _on_clear_blank(self):
-        self.blank_path = ""
-        self.blank_readable = ""
-        self.blank_label.setText("未选（不做空白比对）")
-        self.blank_label.setToolTip("")
-        self.blank_clear.hide()
-        self._set_status("已清除空白。污染诊断退回纯形状推断。")
 
     def _warm_index(self, path):
         if self.warmer and self.warmer.isRunning():
@@ -2731,12 +2390,9 @@ class MainWindow(QMainWindow):
         )
 
         self.worker = AnalyzeWorker(mz, self.readable_path or self.file_path,
-                                    pol, adduct, ppm,
-                                    blank_path=self.blank_readable or self.blank_path)
+                                    pol, adduct, ppm)
         self.worker.done.connect(self._on_result)
         self.worker.failed.connect(self._on_failed)
-        # 污染诊断阶段的状态提示（2026-12-24）
-        self.worker.stage.connect(self._set_status)
         self.worker.start()
 
     def _on_failed(self, tb):
@@ -3427,8 +3083,6 @@ class MainWindow(QMainWindow):
 
         if res.get("error") and not res.get("candidates"):
             self._set_status(f"没结果：{res['error']}")
-            # 污染卡片要收起来：上一次分析的结论不能留在这次的空结果上
-            self.pollute_card.hide()
             # 同样要清掉空态的灰色内联样式
             self.top_formula.setStyleSheet("")
             self.top_formula.setText("—")
@@ -3476,59 +3130,6 @@ class MainWindow(QMainWindow):
             return
 
         self._render_conclusion(res)
-        # 🚨 污染诊断紧跟结论（2026-12-24）：如果这个峰根本是脏东西，
-        # 后面那些分子式/同位素/碎片全都白算，必须先让人看见。
-        self._render_pollution(res)
-        # 候选式页的提示文字要跟着判定改口径（2026-12-24 看截图发现）
-        # 判定是污染时，表格里那行「phthalic anhydride」会被读成答案，
-        # 得在表格上方先说清这是假设性结论。
-        _pv = (res.get("_pollution") or {}).get("verdict")
-        _pinfo = res.get("_pollution") or {}
-        _podd = bool(_pinfo.get("too_wide") or _pinfo.get("gradient_like")
-                     or _pinfo.get("full_rt"))
-        _pfull = bool(_pinfo.get("full_rt"))
-        if _pv == "pollute":
-            self.cand_hint.setText(
-                "⚠ 干扰诊断认为这个峰可能是背景污染。下面这些分子式，"
-                "是在「假设它真的是样品成分」的前提下推出来的 —— "
-                "如果诊断没错，它们都不用看。")
-            self.cand_hint.setStyleSheet(
-                f"color:{POLLUTE_STYLE['pollution'][0]};")
-        elif _pv == "early":
-            self.cand_hint.setText(
-                "⚠ 这个峰的峰顶几乎在死体积里，可能没在柱上保留。"
-                "下面的分子式是「假设它真是样品成分」算出来的，"
-                "参考价值有限。")
-            self.cand_hint.setStyleSheet(
-                f"color:{POLLUTE_STYLE['early'][0]};")
-        elif _pfull:
-            # 全 RT 有响应但库里没有身份（2026-12-24）
-            # ------------------------------------
-            # 这一档的说法要比「形状异常」更明确：不是形状怪，
-            # 是**这个信号贯穿了整条梯度**，说明它不依赖色谱保留。
-            self.cand_hint.setText(
-                "⚠ 这个信号贯穿了整条梯度（首尾都还有响应），"
-                "可能不是正常的化合物。下面这些分子式是在「假设它真的是"
-                "样品成分」的前提下推出来的 —— 先看左侧的诊断卡片。")
-            self.cand_hint.setStyleSheet(
-                f"color:{POLLUTE_STYLE['suspect'][0]};")
-        elif _podd:
-            # 形状异常但还没定案的 suspect（2026-12-24）
-            # --------------------------------------
-            # 这一档最容易读错：表格里列着 5 个分子式，第一个还带
-            # 「可能 5 个」的展开箭头，看起来像有答案。但如果我们
-            # 已经在说明「这形状不像单个化合物」，那这些分子式只是
-            # 「假如它是真的」的产物，不能当结果看。
-            self.cand_hint.setText(
-                "⚠ 这个信号的形状可能不正常（不像单个化合物的峰）。"
-                "下面这些分子式，是在「假设它真的是样品成分」的前提下"
-                "推出来的 —— 先看左侧的诊断卡片。")
-            self.cand_hint.setStyleSheet(
-                f"color:{POLLUTE_STYLE['suspect'][0]};")
-        else:
-            self.cand_hint.setText(
-                "选中任意一行，下面会列出这个分子式对应的全部可能化合物。")
-            self.cand_hint.setStyleSheet("")
         self._render_evidence(res)
         self._render_table(res)
         self._render_adducts(res)
@@ -3569,39 +3170,6 @@ class MainWindow(QMainWindow):
         # 状态栏也用分数口径（2026-12-24 修不一致）
         # 之前徽章按分数、状态栏按 reliability，同一个结果两处说法不同：
         # 徽章「中等」而状态栏「低可信」。统一从分数推。
-        #
-        # ⚠️ 污染/死体积峰时状态栏也不许报分数（2026-12-24）——
-        # 否则左上角徽章写着「先看污染诊断」，底下状态栏还在说
-        # 「完成：C8H4O3（低可信 36 分）」，等于又把它当答案了。
-        #
-        # 🚨 「形状异常」的 suspect 同理（2026-12-24 第二批）
-        # ------------------------------------------
-        # 那时徽章写「先看形状」、评分板写「这次不打分」，
-        # 状态栏再报「低可信 34 分」就是第三套口径，又回去了。
-        _pol2 = res.get("_pollution") or {}
-        _odd2 = bool(_pol2.get("too_wide") or _pol2.get("gradient_like"))
-        _full2 = bool(_pol2.get("full_rt"))
-        if _pol2.get("verdict") in ("pollute", "early") or _odd2 or _full2:
-            if _full2 and _pol2.get("verdict") == "suspect":
-                self._set_status(
-                    "这个信号贯穿了整条梯度，可能不是正常的化合物 —— "
-                    "先看左侧的诊断卡片。")
-                return
-            if _odd2 and _pol2.get("verdict") == "suspect":
-                self._set_status(
-                    "这个信号的形状可能不正常（不像单个化合物的峰），"
-                    "先看左侧的诊断卡片。")
-                return
-            try:
-                import pollution as _pl
-                _vt = _pl.verdict_label(_pol2.get("verdict"))
-            except Exception:
-                _vt = "可疑"
-            self._set_status(
-                f"这个 m/z 可能不是样品成分（{_vt}），先看左侧的诊断卡片。"
-            )
-            return
-
         g = solver.grade_result(res)
         total = g.get("total", 0) if g.get("available") else 0
         rel = ("high" if total >= 70 else "medium" if total >= 50 else "low") \
@@ -3671,103 +3239,6 @@ class MainWindow(QMainWindow):
         # 分数是「这次证据值不值得信」的绝对评价，跟候选排序（相对比较）
         # 是两回事。所以这里单独算，不复用 confidence。
         self.score_board.set_grade(solver.grade_result(res))
-
-        # 🚨 判成污染/死体积峰时，评分板要改口径（2026-12-24 看截图发现）
-        # ----------------------------------------------------------
-        # 截图里出现过这种自相矛盾的画面：
-        #     左上角：「36 分 · 低可信 · 证据不足，别直接采信」
-        #     紧下方：「⚠ 这个峰可能是背景污染」
-        # 两条都对，但放在一起用户无所适从 —— 36 分是在**认真地
-        # 给一个污染物打分**，那个分数本身就没有意义。
-        #
-        # 更糟的是，候选表里还列着「邻苯二甲酸酐」、化合物表里列着
-        # 「phthalic anhydride」—— 用户会以为这就是答案。
-        #
-        # 所以：判定是污染或死体积峰时，把「可信度」改成「这个峰不该
-        # 继续分析」，并且明说下面的分子式只是"如果它是真的"会是什么。
-        _pol = res.get("_pollution") or {}
-        _v = _pol.get("verdict")
-
-        # 🚨 「形状异常」的 suspect 也不能给分数（2026-12-24 看截图发现）
-        # ----------------------------------------------------------
-        # 加了「极宽」和「梯度跟随型」两条判据后，多了一种情况：
-        #     判 suspect，但理由是「这个信号的形状不像单个化合物的峰」。
-        # 截图里 102.0918 就是这样：
-        #     左上角「34 分 · 低可信 · 证据不足，别直接采信」
-        #     下方「这个信号的形状不正常…不像单个化合物的峰」
-        # 34 分看起来像「这次分析质量一般」，实际意思是「这个峰可能
-        # 根本不是样品成分」—— 完全不同的处境，用户会读错。
-        #
-        # 所以这两种形状异常也走「不打分」，但不改徽章口径 ——
-        # 它毕竟还是 suspect，不是已经判定的污染，说「先看污染诊断」
-        # 太重了。徽章写「先看形状」，把解释交给评分板。
-        #
-        # 🚨 full_rt 那一档另有说法（2026-12-24 泰哥定）
-        # -----------------------------------------
-        # 「全 RT 都有响应」不是「形状怪」，而是**信号贯穿整条梯度**，
-        # 说明它不依赖色谱保留。徽章写「先看覆盖」更准确 ——
-        # 这是位置/覆盖度的证据，不是形状的证据。
-        _odd_shape = bool(_pol.get("too_wide") or _pol.get("gradient_like"))
-        _full_rt = bool(_pol.get("full_rt"))
-
-        if _v in ("pollute", "early") or _odd_shape or _full_rt:
-            if _v == "pollute":
-                self.rel_badge.setText("先看污染诊断")
-                self.score_board.set_blocked(
-                    "这次不打分。\n\n"
-                    "评分是在「假设这个峰是样品成分」的前提下算的。"
-                    "既然它更可能是背景污染，这个分数就不成立。\n\n"
-                    "右边那些分子式和化合物，也都是在同一个假设下推出来的 —— "
-                    "先看下面的干扰诊断卡片。")
-            elif _v == "early":
-                self.rel_badge.setText("先看位置")
-                self.score_board.set_blocked(
-                    "这次不打分。\n\n"
-                    "峰顶落在死体积区，更像随流动相一起冲出来的东西，"
-                    "不是柱上分离出来的成分。\n\n"
-                    "先看下面的位置诊断卡片。")
-            elif _full_rt:
-                self.rel_badge.setText("先看覆盖")
-                self.score_board.set_blocked(
-                    "这次不打分。\n\n"
-                    "这个信号贯穿了整条梯度 —— 首尾都还有实打实的响应。"
-                    "化合物要在柱上保留才会被洗脱，信号只能出现在一段有限的"
-                    "时间窗里，所以它更可能是背景而不是样品成分。\n\n"
-                    "这时候「分子式推得准不准」已经不是主要问题了。"
-                    "先看下面的诊断卡片。")
-            else:
-                # suspect + 形状异常：分数同样不该出现
-                self.rel_badge.setText("先看形状")
-                if _pol.get("too_wide"):
-                    self.score_board.set_blocked(
-                        "这次不打分。\n\n"
-                        "这个信号的半高宽占了小半条梯度 —— 那不是单个化合物"
-                        "洗脱出来该有的形状，所以「分子式推得准不准」这个"
-                        "问题已经不重要了。\n\n"
-                        "它可能是几个组分连着流出，也可能是背景在随梯度"
-                        "持续洗出。先看下面的形状诊断卡片。")
-                else:
-                    self.score_board.set_blocked(
-                        "这次不打分。\n\n"
-                        "这个信号从头到尾都测得到、幅度却很低，中段还鼓成"
-                        "一个宽包 —— 这种「强度不固定」的样子不像洗脱出来"
-                        "的化合物，更像背景跟着梯度在变。\n\n"
-                        "先看下面的形状诊断卡片。")
-            self.rel_note.setText("")
-            if _v == "pollute":
-                _pc = POLLUTE_STYLE["pollution"]
-            elif _v == "early":
-                _pc = POLLUTE_STYLE["early"]
-            else:
-                _pc = POLLUTE_STYLE["suspect"]
-            self.rel_badge.setStyleSheet(
-                f"background:{_pc[1]}; color:{_pc[0]}; border-radius:9px;"
-                f" padding:3px 14px; font-weight:700; font-size:8.5pt;"
-            )
-        else:
-            self.score_board.set_blocked("")
-            self.rel_note.setText(res.get("reliability_note") or "")
-            fit_wrapped(self.rel_note)
 
     def _render_evidence(self, res):
         """左侧「依据」：按条目排版，不是一段话。
@@ -3919,299 +3390,6 @@ class MainWindow(QMainWindow):
         lab = QLabel("—")
         lab.setObjectName("evidBody")
         self.evid_grid.addWidget(lab, 0, 0, 1, 2)
-
-    # ── 污染诊断渲染（2026-12-24）──────────────────────────────────
-    def _render_pollution(self, res):
-        """分析完，先判断这个峰是不是背景污染。
-
-        🚨 为什么要在最前面做（2026-12-24）
-        ---------------------------------
-        如果一个 m/z 根本就是 PEG 或增塑剂的碎片，那么后面推出来的
-        分子式、RDBE、同位素吻合度全都没有意义 —— 我们在认真地给
-        一个垃圾做结构解析。用户最该先看到的是「这是脏东西」，
-        而不是一张看起来很专业的候选表。
-
-        但不是所有情况都能确定。判成「可疑」时也如实说可疑，
-        并把理由摊开来 —— 让用户自己判断，比替他下结论有用。
-        """
-        self.pollute_card.hide()
-        if not res:
-            return
-        info = res.get("_pollution")
-        if not info:
-            return
-
-        verdict = info.get("verdict")
-        label = {"pollute": "pollution", "suspect": "suspect",
-                 "early": "early"}.get(verdict, "pass")
-        color, bg, title = POLLUTE_STYLE[label]
-
-        # 🚨 full_rt 要换标题（2026-12-24 看截图发现）
-        # --------------------------------------
-        # 「? 这个峰有些可疑」这个说法是给「形态不太典型」准备的。
-        # 但全 RT 响应不是「有点可疑」，它是一条很硬的观察 ——
-        # 信号不依赖保留，这本身就足以让人先别往下看分子式。
-        # 沿用原来的标题会把这件事说轻了。
-        if info.get("full_rt") and verdict == "suspect":
-            title = "⚠ 这个峰贯穿了整条梯度"
-
-        # 🚨 空白比对给了实测结论时，标题以它为准（2026-12-25）
-        # ------------------------------------------------
-        # 「确认为背景」和「空白里没有」这两种结论，证据等级比形状推断
-        # 高一整档 —— 标题上必须体现出来，否则用户看到的还是那句
-        # 泛泛的「这个峰贯穿了整条梯度」，不会意识到这次是真查过了空白。
-        _bt = info.get("blank_title")
-        if _bt:
-            title = _bt
-            # confirm 是「确认了」，用污染色；overturn 是「推翻了」，
-            # 降到可疑色 —— 图上颜色跟着证据走，不能还留着红色吓人。
-            _b = info.get("blank") or {}
-            if _b.get("state") == "overturn":
-                color, bg = POLLUTE_STYLE["suspect"][0], POLLUTE_STYLE["suspect"][1]
-
-        self.pollute_card.setStyleSheet(
-            f"#polluteCard {{ background:{bg}; border:1px solid {color}44;"
-            f" border-radius:10px; }}"
-            f"#polluteTitle {{ color:{color}; font-weight:700; font-size:9.5pt; }}"
-            f"#polluteBody {{ color:{TEXT}; font-size:8.5pt; }}"
-        )
-        self.pollute_title.setText(title)
-
-        lines = []
-        # ① 结论一句话
-        #
-        # 🚨 suspect 的内部成因不一样，措辞不能一概而论（2026-12-24）
-        # --------------------------------------------------
-        # 加了「极宽」和「梯度跟随型」两条判据后，suspect 至少有四种来源，
-        # 而它们的确定程度差别很大：
-        #   形态很像但库里没有      → 我们说不出它是什么，只能说可疑
-        #   形态一般但库命中        → 身份对上了，只是形状不典型
-        #   宽到 40%+ 但库里没有    → **形状本身已经不像正常色谱峰了**
-        #   贴地铺满 + 宽鼓包       → 看着像梯度跟随型污染，但没身份
-        # 第三种最容易被用户低估（「可疑」听起来像没事），必须单独说重一点。
-        hit = info.get("lib_hit")
-        _shape = info.get("shape") or {}
-        _very_wide = (float(_shape.get("w50_frac") or 0) >= 0.40
-                      and float(_shape.get("detect_rate") or 0) >= 0.90)
-        _gradient = (float(_shape.get("detect_rate") or 0) >= 0.90
-                     and float(_shape.get("med_ratio") or 1) < 0.12
-                     and float(_shape.get("w50_frac") or 0) >= 0.08
-                     and float(_shape.get("w10_frac") or 0) >= 0.20)
-        _full = bool(info.get("full_rt"))
-        _bstate = (info.get("blank") or {}).get("state")
-
-        # 🚨 空白比对给出实测结论时，结论句必须以它开头（2026-12-25）
-        # ---------------------------------------------------
-        # 这是这一版最重要的分寸：**有 blank 和没 blank，是两种证据等级**。
-        #   有 blank → 实测对比，可以说得实（「空白里也有」「空白里没有」）
-        #   没 blank → 形状推断，只能说「可能」
-        # 如果两种情况共用同一句结论，用户永远分不清哪句是测出来的、
-        # 哪句是猜的 —— 这个区别比判定本身更重要。
-        #
-        # ⚠️ 实测句放最前面，形状句退到后面作为补充，
-        #    而且要明确写「另外，从峰形上看」——那是在交代证据的层次。
-        #
-        # 🚨 incomparable 不进这两支（2026-12-25）
-        # -------------------------------------
-        # 「空白条件不一致」不是一条关于这个 m/z 的结论，它说的是
-        # 「这次比对作废」。如果它也占用结论句的位置，用户会以为
-        # 软件已经给出了判断；而实际上下面的形状判定照旧有效。
-        # 所以它只在 reasons 末尾作为附注出现，结论句仍然走形状那一套。
-        if _bstate == "confirm":
-            lines.append(
-                "<b>这个信号在空白里也有，可以确认是背景，不是样品成分。</b>"
-                "这是拿空白进样实测对比出来的，不是从峰形推断的。")
-            if _full:
-                lines.append("另外，仅从峰形上看，它也贯穿了整条梯度 —— "
-                             "两条证据指向同一个结论。")
-        elif _bstate == "overturn":
-            lines.append(
-                "<b>空白里没有这个信号，所以它不像是系统背景。</b>"
-                "但它本身仍然不正常（不依赖色谱保留），"
-                "来源更可能在样品一侧。")
-        elif _full and verdict in ("pollute", "suspect"):
-            # 🚨 「全 RT 有响应」值得单独一套说法（2026-12-24 泰哥定）
-            # ------------------------------------------------
-            # 这一类的证据不是「形状怪」，而是**信号不依赖色谱保留**。
-            # 这比形状更根本，所以放最前面说，而不是埋在理由里。
-            #
-            # ⚠️ 结论句必须短（2026-12-24 看渲染图发现）
-            # --------------------------------------
-            # 第一版把「首尾都有响应 + 化合物要在柱上保留才会被洗脱 +
-            # 信号不该铺满全程」也写进了结论句，结果下面 reasons 里
-            # 同样的意思又说了一遍，整张卡片读起来在绕圈。
-            # 分工定死：**结论句只下判断，证据全部交给 reasons。**
-            if hit:
-                lines.append(
-                    f"<b>这个信号贯穿了整条梯度，可能不是正常的化合物。</b> "
-                    f"它和干扰库里的「{_esc(hit.get('name',''))}」对得上。")
-            else:
-                lines.append(
-                    "<b>这个信号贯穿了整条梯度，可能不是正常的化合物。</b>")
-        elif verdict == "pollute" and hit:
-            lines.append(
-                f"<b>这个 m/z 很可能是背景污染，而不是样品成分。</b> "
-                f"它和干扰库里的「{_esc(hit.get('name',''))}」对得上。")
-        elif verdict == "pollute":
-            lines.append("<b>这个 m/z 的形态像背景污染。</b>"
-                         "但库里没有能对上的已知污染物。")
-        elif verdict == "suspect" and _very_wide:
-            lines.append(
-                "<b>这个信号的形状不正常，但库里没有能对上的条目。</b>"
-                "它的半高宽占了小半条梯度 —— 单凭这一点就不像单个化合物的峰，"
-                "不过说不出它具体是什么，所以只到这里。")
-        elif verdict == "suspect" and _gradient:
-            lines.append(
-                "<b>这个信号像是随梯度一起变化的背景，但还不能定案。</b>"
-                "它从头到尾都测得到、幅度却很低，中段还鼓成一个宽包 —— "
-                "这种「强度不固定」的样子不像洗脱出来的化合物。")
-        elif verdict == "suspect":
-            lines.append("<b>这个 m/z 有些可疑，但还不能确定是污染。</b>")
-        elif verdict == "early":
-            # 这一类既不是"脏"，也不是"样品成分"，措辞要分清
-            lines.append(
-                "<b>这个峰可能根本没在色谱柱上保留。</b>"
-                "它在整条梯度最开头就冲到最高，之后一路很低 —— "
-                "更像随死体积一起流出的东西，不像样品里的成分。")
-        else:
-            lines.append("这个 m/z 看起来是正常的色谱峰，不像背景污染。")
-
-        # ② 依据：为什么这么判
-        # 🚨 要滤掉和结论重复的句子（2026-12-24 看渲染图发现）
-        # ------------------------------------------------
-        # 结论句已经写了「它和干扰库里的 DBP 对得上」，
-        # 第一条理由紧接着又说「形态像背景污染，且和干扰库里已知污染物对得上」——
-        # 同一件事说两遍。用户读完只记住了重复，没得到新信息。
-        #
-        # 两条规则：
-        #   ① 结论句里已经有「库」，理由里带「库」的就是重复的
-        #   ② 理由里出现了结论句的关键判断词（如「没在色谱柱上保留」），也是重复
-        #
-        # 🚨 full_rt 的过滤规则不一样，别照抄（2026-12-24）
-        # --------------------------------------------
-        # 结论句已经说了「贯穿了整条梯度」。full_rt 的 reasons[0] 里
-        # 带着具体数字（100% 的扫描、首尾 1.5e+07）—— **这个数字不能删**，
-        # 它是用户唯一能自己复核的实测量。所以不能整条滤掉，
-        # 而是把和结论句重合的那半句「这个信号贯穿了整条梯度：」摘掉，
-        # 只留下数值部分。
-        reasons = list(info.get("reasons") or [])
-        # 🚨 有空白实测时，reasons[0] 已经是实测句，不是 full_rt 那句（2026-12-25）
-        # ------------------------------------------------------------------
-        # 原来的去重逻辑认死「reasons[0] 就是 full_rt 的形态句」，
-        # 于是会去剥它的前缀。现在实测句排在前面，reasons[0] 是
-        # 「对比过空白进样：……」，剥前缀剥不动（只是白跑一遍），
-        # 但 `reasons[0] = _r0` 会把它原样写回 —— 真正该处理的
-        # full_rt 句被留在了 reasons[1]，没被去重。
-        # 所以要先找到那条真正的 full_rt 形态句再处理，不能认死下标 0。
-        _r0_idx = 0
-        if _bstate in ("confirm", "overturn"):
-            for _i, _r in enumerate(reasons):
-                if _r.startswith("这个信号贯穿了整条梯度"):
-                    _r0_idx = _i
-                    break
-            else:
-                _r0_idx = -1        # 没有那句，不用处理
-        if _full and reasons and _r0_idx >= 0:
-            _r0 = reasons[_r0_idx]
-            # ① 结论句已经说了「贯穿了整条梯度」，这个开头是重复的
-            for _dup in ("这个信号贯穿了整条梯度：", "这个信号贯穿了整条梯度,"):
-                if _r0.startswith(_dup):
-                    _r0 = _r0[len(_dup):].strip()
-                    break
-            # ② hit 存在时结论句也说了「和 xxx 对得上」，
-            #    理由末尾那半句「m/z 还对上了干扰库里的「TEA」」同理
-            #    （2026-12-24 看 fullrt_tea 截图发现整张卡片同一件事说了三遍）
-            if hit:
-                _cut = _r0.find("m/z 还对上了干扰库里的")
-                if _cut < 0:
-                    _cut = _r0.find("m/z 还对上了")
-                if _cut > 0:
-                    # 🚨 剥完必须补回句号（2026-12-25 看 confirm 截图发现）
-                    # 原来只 rstrip("，, 。")，把结尾标点一起去掉了，
-                    # 界面上就出现一条没有句号、悬在那里的话：
-                    #   「……连梯度的首尾都还有 4.9e+06 的响应」
-                    # 中文正文里每条理由都是完整句子，缺标点看着像被截断。
-                    _r0 = _r0[:_cut].rstrip("，, 。；; ") + "。"
-            reasons[_r0_idx] = _r0
-        if hit and verdict == "pollute":
-            # 🚨 别把实测句也滤掉（2026-12-25）
-            # 实测句里也提到「干扰库里没有能对上的条目」之类，
-            # 按「带库字就删」会误删 —— 而它是这张卡片上最硬的证据。
-            reasons = [r for r in reasons
-                       if "库" not in r or r.startswith("对比过空白进样")]
-        if verdict == "early":
-            reasons = [r for r in reasons if "没在色谱柱上保留" not in r]
-        if reasons:
-            # 🚨 full_rt 要显示全部理由，不能砍到 3 条（2026-12-24）
-            # ------------------------------------------------
-            # full_rt 有 4 条理由，第 3 条是「背景和真峰可能叠在同一个 m/z 上」
-            # —— 那是这条判据的根本局限，用户确认过鉴定结果时会拿它反驳，
-            # 砍掉就等于不解释。用 [:3] 会把它挤到第 4 位而删掉。
-            #
-            # ⚠️ 别为了省版面砍这条：界面可以长，但不能让用户以为
-            #    软件在否定他已经验证过的结论。
-            #
-            # 🚨 有空白实测时同样要放宽（2026-12-25）
-            # ----------------------------------
-            # 实测句（1~2 条）是排在 reasons 最前面的，如果还按 3 条截，
-            # 第 3 条往往就是「叠加局限」那条被挤掉，或者只留下实测句、
-            # 把形状证据全砍光 —— 用户就看不到「为什么形状也像」了。
-            # 有实测就给 5 条：2 条实测 + 3 条形状，两边都够看。
-            #
-            # 🚨 incomparable 的附注绝对不能被截掉（2026-12-25）
-            # ------------------------------------------
-            # 它挂在 reasons **末尾**，按条数截一定先被砍。
-            # 而它说的是「这份空白用不上，请换一张」—— 用户不看到这句，
-            # 就会以为空白比对已经生效了，下次还拿错批次的数据来比。
-            # 所以这一档按「完整长度」显示，一条不删。
-            if _bstate == "incomparable":
-                _keep = len(reasons)
-            elif _bstate in ("confirm", "overturn"):
-                _keep = 5
-            elif _full:
-                _keep = 4
-            else:
-                _keep = 3
-            # ⚠️ 顺序：先 _esc 再 _md_bold（2026-12-25）
-            # 理由文案里的 **重点** 是 Markdown 写法，QLabel 不认，
-            # 不转就会原样显示两个星号。_md_bold 必须在转义之后跑。
-            lines.append("<br>".join(_md_bold(_esc(r)) for r in reasons[:_keep]))
-
-        # ③ 库命中的详细归属
-        if hit:
-            alts = hit.get("alts") or []
-            if len(alts) > 1:
-                lines.append(
-                    "同一质量数下可能的归属："
-                    + "、".join(_esc(a.split("·")[0].strip())
-                                for a in alts[:4]))
-            origin = hit.get("origin")
-            if origin:
-                lines.append(f"常见来源：{_esc(origin)}")
-            srcs = hit.get("sources") or []
-            if srcs:
-                lines.append(f"<span style='color:{MUTED}'>"
-                             f"数据来源：{'、'.join(srcs)}</span>")
-
-        self.pollute_body.setText("<br>".join(lines))
-        # 同样要手动量高度：QLabel 对中文换行点估得偏少，不给就是文字被切
-        fit_wrapped(self.pollute_body)
-        self.pollute_card.show()
-
-    def _on_query_contaminant(self):
-        """点按钮跳到干扰查询页，用当前 m/z 查一遍。"""
-        if self.contam_tab is None:
-            return
-        mz = None
-        try:
-            mz = float(self.mz_edit.text().strip())
-        except ValueError:
-            pass
-        idx = self.tabs.indexOf(self.contam_tab)
-        if idx >= 0:
-            self.tabs.setCurrentIndex(idx)
-        self.contam_tab.focus_search(mz)
-
 
     @staticmethod
     def _rdbe_tooltip(cand) -> str:
@@ -4771,35 +3949,6 @@ def _selftest() -> int:
         return "中文名表加载"
     check("中文名表加载", _t_zh)
 
-    def _t_contam():
-        """干扰物库能否加载，且能真查到一个已知离子。
-
-        🚨 为什么必须在自检里查一次（2026-12-24）
-        --------------------------------------
-        这个文件**漏打进包里时不会报任何错**：走的是
-        `raw.get("contaminants") or []`，读不到就是空列表，
-        「干扰查询」页空白、污染诊断的库匹配全部失效 ——
-        但界面看起来完全正常，用户只会以为"库里没这个离子"。
-
-        所以这里不只检查文件存在，还要**实际查一条**：
-        149.0233（邻苯二甲酸酐）是最常见的干扰之一，查不到
-        就说明库没生效。
-        """
-        import contaminant as cm
-        info = cm.info()
-        n = info.get("count") or 0
-        if n < 500:
-            raise RuntimeError(
-                f"干扰物库只有 {n} 条（应 ≥500），"
-                f"data/contaminants.json.gz 可能没打进包里")
-        hits = cm.match_mz(149.0233, tol_ppm=20, mode="POS")
-        if not hits:
-            raise RuntimeError(
-                f"库有 {n} 条，但查不到 149.0233（邻苯二甲酸酐）—— "
-                f"索引或数据损坏")
-        return f"干扰物库 {n} 条，查到 {hits[0]['name'][:24]}"
-    check("干扰物库加载", _t_contam)
-
     # ---- ② 计算链路 ----
     print("\n[2/4] 计算链路")
 
@@ -4833,28 +3982,6 @@ def _selftest() -> int:
         # 多一项弱证据反而压低总分，正是「短板优先」的设计意图。
         return f"{res.get('top_formula')} {g['total']} 分（手填同位素，两项证据）"
     check("推断 + 评分", _t_grade)
-
-    def _t_pollution():
-        """污染判定能否真的跑起来、四类判据是否都还分得开。
-
-        🚨 为什么必须查（2026-12-24）
-        --------------------------
-        pollution.py 是纯计算模块，**坏了不会报错**：判据里某个门槛
-        写错、或者某一类分支被误删，程序照常跑、界面照常显示，只是
-        结论变成错的。这种失效靠「能不能 import」完全查不出来。
-
-        上一版就吃过这个亏的反面：自检只测了老两类判据，
-        梯度跟随型是后来加的、不在自检里，打包版出现过
-        「自检全过但功能失效」。
-
-        所以这里调 pollution._selftest()，它内部造了四类 EIC：
-            污染型 / 真实型 / 梯度跟随型 / 全RT响应型
-        并且**成对**验证了「全RT抓得到」和「噪底挡得住」——
-        后者若失效，真实代谢物会被大面积误判成污染。
-        """
-        import pollution as _pl
-        return _pl._selftest()
-    check("污染判定（四类判据）", _t_pollution)
 
     # ---- ③ 外部依赖：.raw 转换 ----
     # 🚨 加这一段的原因（2026-12-24 泰哥实测报错后才补的）

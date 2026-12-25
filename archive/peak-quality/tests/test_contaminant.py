@@ -770,13 +770,109 @@ ok("但**不降到 pass**（它仍不依赖保留，定量照样受影响）",
 ok("并打上 blank_overturned 标记",
    _fake2.get("blank_overturned") is True, "")
 
-# ── irrelevant：空白贯穿、样品不贯穿 ──────────────────────────
+# ── under_peak：空白贯穿、样品里是集中的真峰 ──────────────────
+# 🚨 这一档是 2026-12-25 用同批真实数据（testdata/same）改出来的
+# ---------------------------------------------------------
+# 原来的实现把「空白贯穿 + 样品不贯穿」一律判 irrelevant，意思是
+# 「背景存在，只是没污染到这个 m/z」。实测 m/z 72.0809 推翻了这个：
+#     样品 [       █            ] 一个干净单峰，两端只有峰值的 0.9%
+#     空白 [█▆▅▅▄▃▂▃▃▂▂▂▂▁▁▁▁▁▁▁] 全程铺满
+# 样品不是没信号，而是有个真峰，只是浓度低、两端 1.8e5 够不到
+# 5e5 的绝对门槛。这种情况下背景就在峰底下，峰面积里掺着它 ——
+# 判 irrelevant 会让人以为可以照常用这个峰定量。
 cmp_i = P.compare_blank(e_blank_clean, e_blank_full, r_bc, r_bf)
-check("空白贯穿但样品不贯穿 → irrelevant（背景没污染到这个 m/z）",
-      cmp_i["state"], "irrelevant")
+check("空白贯穿 + 样品里是集中真峰 → under_peak（背景与真峰叠加）",
+      cmp_i["state"], "under_peak")
 _fake3 = {"verdict": "pass", "confidence": "medium"}
 P._apply_blank_verdict(_fake3, cmp_i)
-check("irrelevant 不改判定", _fake3["verdict"], "pass")
+check("under_peak 不改判定（真峰还是真峰）", _fake3["verdict"], "pass")
+ok("但打上 blank_under_peak 标记",
+   _fake3.get("blank_under_peak") is True, "")
+
+# ── irrelevant：空白贯穿、样品里压根没信号 ──────────────────
+_e_none = {"points": [], "n_scans": 100, "n_hit": 0,
+           "rt_min": 0.0, "rt_max": 0.0, "rt_span": 10.0,
+           "rt_first": 0.0, "rt_last": 10.0,
+           "int_max": 0.0, "rt_at_max": 0.0}
+r_none = P.judge(_e_none, hits=[])
+cmp_none = P.compare_blank(_e_none, e_blank_full, r_none, r_bf)
+check("空白贯穿但样品里完全没信号 → irrelevant（背景没波及这一档）",
+      cmp_none["state"], "irrelevant")
+_fake4 = {"verdict": "pass", "confidence": "medium"}
+P._apply_blank_verdict(_fake4, cmp_none)
+check("irrelevant 不改判定", _fake4["verdict"], "pass")
+
+# ── confirm 的第二条路：样品侧没贯穿，但强度没超过空白 ──────────
+# 🚨 这条守的是同批真实数据（testdata/same）跑出来的 6 个反例
+# -------------------------------------------------------
+# 它们当时全被判成 irrelevant（「背景没波及这一档」），而字符画是：
+#   m/z 87.0555  样品 [▆▆▄▃▃▃▂▂▂▁▁▁▂▁▁▅▅▁▁▁▄▂▁▁▁▁▁▁▁▁▁▁▁ ▁▁▁▄▅▅▇▇███▇]
+#                空白 [▅▅█▄▃▃▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁ ▁▁▃▅▅▆▇███▇]
+# 两条几乎重合，背景就是样品里看到的全部信号 —— 判「没波及」明确是错的。
+# 它们没走 full_rt 的原因：detect_rate 只有 70~85%，中段掉到检测阈以下。
+# 中段低 ≠ 没信号，所以判据要看强度不看形状：样品峰值 <= 空白的 3 倍。
+#
+# 造数据：空白铺满全程；样品跟着同样的轮廓但整体压低（模拟基质抑制），
+# 中段回落到 0（模拟掉到检测阈以下），n_hit 因此掉到 ~70%，
+# 同时不构成集中真峰（中位比不低）。
+#
+# ⚠️ 中段必须写成 0，不能只写个小值 —— detect_rate = n_hit / n_scans，
+#    而 n_hit 统计 v > 0。写 3e5 的话 n_hit 还是满的，detect=100%，
+#    就走 shape 分支了，验不到这条。
+_lvl_blank = mk_full_rt(base=2.0e6, hump=1.6e7, lo=0.05, hi=0.95)
+_lvl_pts = []
+for _rt, _v in _lvl_blank["points"]:
+    if 3.0 <= _rt <= 7.0:
+        _lvl_pts.append((_rt, 0.0))      # 中段掉到检测阈以下
+    else:
+        _lvl_pts.append((_rt, float(_v * 0.6)))   # 其余是空白的 60%
+_lvl_sample = mk_eic(_lvl_pts, rt_at_max=_lvl_blank["rt_at_max"])
+r_lvl_s = P.judge(_lvl_sample, hits=[])
+r_lvl_b = P.judge(_lvl_blank, hits=[])
+cmp_lvl = P.compare_blank(_lvl_sample, _lvl_blank, r_lvl_s, r_lvl_b)
+
+_ss_lvl = r_lvl_s.get("shape") or {}
+ok("前提：这个样品侧确实没被判成贯穿（否则验不到这条分支）",
+   r_lvl_s.get("full_rt") is False,
+   f"detect={_ss_lvl.get('detect_rate', 0)*100:.0f}%")
+check("空白贯穿 + 样品峰值没超过空白 3 倍 → confirm（背景就是样品里的全部信号）",
+      cmp_lvl["state"], "confirm")
+check("并且标明是靠强度判的，不是靠形状",
+      cmp_lvl.get("confirm_via"), "level")
+
+_fake5 = {"verdict": "pass", "confidence": "low"}
+P._apply_blank_verdict(_fake5, cmp_lvl)
+check("via=level 的 confirm 照常提成 pollute", _fake5["verdict"], "pollute")
+
+_t_lvl = P.blank_sentences(cmp_lvl, 87.0555)[1]
+# 🚨 标题不能写「确认为背景」——用户回头去看 EIC 会发现样品侧并没贯穿，
+#    反而怀疑软件在瞎说。要给的是判据本身。
+ok("via=level 的标题不说「确认为背景」，而说判据",
+   _t_lvl is not None and "确认" not in _t_lvl, str(_t_lvl))
+ok("但标题仍然点出「空白里有这个背景」",
+   _t_lvl is not None and "背景" in _t_lvl, str(_t_lvl))
+
+# 反面对照：样品侧同样断续，但峰值远超空白（12 倍）→ 不能判 via=level 的 confirm
+# 那种情形是「真峰/基质增强叠加在背景上」，说「样品里没看到超出它的成分」
+# 就是错的。它落在 irrelevant（形态不像集中单峰，但明显高过背景）。
+#
+# ⚠️ 别用「形状和空白一样、强度乘 12」来造这个对照 —— 那样两边都
+#    full_rt，走 shape 分支判 confirm 是正确的（背景确实贯穿），
+#    验不到 level 判据的边界。
+_hi_pts = []
+for _rt, _v in _lvl_blank["points"]:
+    if 3.0 <= _rt <= 7.0:
+        _hi_pts.append((_rt, 0.0))            # 中段同样断掉，detect 也上不去
+    else:
+        _hi_pts.append((_rt, float(_v * 12.0)))
+_hi_sample = mk_eic(_hi_pts, rt_at_max=_lvl_blank["rt_at_max"])
+r_hi = P.judge(_hi_sample, hits=[])
+ok("前提：反面对照的样品侧也没贯穿",
+   r_hi.get("full_rt") is False,
+   f"detect={(r_hi.get('shape') or {}).get('detect_rate', 0)*100:.0f}%")
+cmp_hi = P.compare_blank(_hi_sample, _lvl_blank, r_hi, r_lvl_b)
+check("反面对照：样品峰值远超空白（样/空 12 倍）→ 不能判 confirm",
+      cmp_hi["state"], "irrelevant")
 
 # ── no_info：两边都不贯穿 ───────────────────────────────────
 e_mid = []
@@ -917,6 +1013,102 @@ ok("但机制说明还在（来源在系统一侧）",
    any("流动相" in x or "管路" in x or "进样系统" in x for x in _sent_c), "")
 ok("定量提醒也还在",
    any("定量" in x for x in _sent_c), "")
+
+
+print()
+print("=" * 78)
+print("13b. 真实回归：同批数据（testdata/same）跑出来的 8 个边界案例")
+print("=" * 78)
+
+# 🚨 这一节守的是**已经踩过的具体坑**，全部来自真实数据（2026-12-25）
+# -----------------------------------------------------------------
+# 数据是 testdata/same/{Blk_01_POS, SR_1_POS}.raw 转出来的 mzML。
+# 不把 mzML 放进测试目录（170 MB），所以这里用合成数据复现
+# **同样的形态组合**，并把当时正确的结论钉死。
+#
+# 八个案例的实测值（样/空 = 样品峰值 / 空白峰值）：
+#   判 confirm(via=level)  113.1076 0.09 / 157.1339 0.19 / 87.0555 1.03
+#                          115.1232 0.33 / 89.0711 1.74 / 97.0762 0.97
+#   判 under_peak          72.0809 11.0 / 118.0865 267 / 86.0966 295
+#                          114.0664 373  ← 两边都贯穿，靠新增判据救回来
+# 分界落在 1.74 与 11.0 之间，阈值取 3.0。
+
+
+def mk_profile(shape_fn):
+    """按函数给的强度剖面造 EIC。"""
+    pts = [(i * 0.1, float(shape_fn(i / 99.0))) for i in range(100)]
+    return mk_eic(pts, rt_at_max=pts[int(np.argmax([p[1] for p in pts]))][0])
+
+
+def _bg_blank():
+    """空白背景：两端高、中段低（真实的梯度跟随型背景）。"""
+    def f(x):
+        return 2.0e6 * (0.75 + 0.25 * np.cos(2 * np.pi * (x - 0.5)))
+    return mk_profile(f)
+
+
+_bg = _bg_blank()
+r_bg = P.judge(_bg, hits=[])
+
+# ① 样品侧被基质抑制：中段掉到 0，两端是空白的 60% → confirm via=level
+_sup = []
+for _rt, _v in _bg["points"]:
+    _sup.append((_rt, 0.0 if 3.0 <= _rt <= 7.0 else _v * 0.6))
+_e_sup = mk_eic(_sup, rt_at_max=_bg["rt_at_max"])
+r_sup = P.judge(_e_sup, hits=[])
+c_sup = P.compare_blank(_e_sup, _bg, r_sup, r_bg)
+check("真实回归①：样品被基质抑制（样/空 0.6）→ confirm",
+      c_sup["state"], "confirm")
+check("  并且认出这是强度判据而非形状", c_sup.get("confirm_via"), "level")
+
+# ② 样品侧峰值与空白相当（样/空 1.0），中段也断 → 仍 confirm via=level
+_same = [(rt, 0.0 if 3.0 <= rt <= 7.0 else v) for rt, v in _bg["points"]]
+_e_same = mk_eic(_same, rt_at_max=_bg["rt_at_max"])
+r_same = P.judge(_e_same, hits=[])
+c_same = P.compare_blank(_e_same, _bg, r_same, r_bg)
+check("真实回归②：样/空 = 1.0（87.0555 那种）→ confirm",
+      c_same["state"], "confirm")
+
+# ③ 文案三档：比例低 / 相当 / 略超，都不能自相矛盾
+for _r, _lo, _tag in ((0.19, "只有", "远低于空白"),
+                      (1.03, "基本相当", "与空白相当"),
+                      (1.74, "同一量级", "略高于空白")):
+    _pts = []
+    for _rt, _v in _bg["points"]:
+        _pts.append((_rt, 0.0 if 3.0 <= _rt <= 7.0 else _v * _r))
+    _e = mk_eic(_pts, rt_at_max=_bg["rt_at_max"])
+    _j = P.judge(_e, hits=[])
+    _c = P.compare_blank(_e, _bg, _j, r_bg)
+    _txt = " ".join(P.blank_sentences(_c, 100.0)[0])
+    _i = _txt.find("最高点是")
+    ok(f"真实回归③-{_tag}：文案措辞对得上（含「{_lo}」）",
+       _lo in _txt, _txt[_i:][:56])
+
+# ④ 两边都贯穿、但样品峰值远超空白 → under_peak（不是 confirm）
+#    这就是 114.0664：基底 1.5e6 铺满 + 峰顶 1.0e9，full_rt 被基底顶成 True
+def _huge(x):
+    base = 1.5e6
+    peak = 1.0e9 * np.exp(-((x - 0.45) ** 2) / (2 * 0.012 ** 2))
+    return base + peak
+_e_huge = mk_profile(_huge)
+r_huge = P.judge(_e_huge, hits=[])
+ok("真实回归④前提：这个样品侧确实被判成了贯穿（否则验不到这条）",
+   r_huge.get("full_rt") is True,
+   f"edge_level={(r_huge.get('shape') or {}).get('edge_level', 0):.1e}")
+ok("  空白侧也贯穿", r_bg.get("full_rt") is True, "")
+c_huge = P.compare_blank(_e_huge, _bg, r_huge, r_bg)
+check("真实回归④：两边都贯穿但样品峰值远高于背景 → under_peak",
+      c_huge["state"], "under_peak")
+ok("  标题说的是「背景与真峰叠在同一个 m/z」，不是「确认为背景」",
+   (P.blank_sentences(c_huge, 114.0664)[1] or "").startswith("⚠ 背景与真峰"),
+   str(P.blank_sentences(c_huge, 114.0664)[1]))
+
+# ⑤ 反面对照：两边都贯穿、样品峰值与空白相当 → 仍然是 confirm（不能过度收）
+_flat = [(rt, v) for rt, v in _bg["points"]]
+_e_flat = mk_eic(_flat, rt_at_max=_bg["rt_at_max"])
+c_flat = P.compare_blank(_e_flat, _bg, r_bg, r_bg)
+check("真实回归⑤：两边都贯穿、峰值相当 → confirm（不能过度收成 under_peak）",
+      c_flat["state"], "confirm")
 
 
 print()
