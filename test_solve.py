@@ -151,9 +151,17 @@ if os.path.exists(REAL):
     check("真实文件 → 有候选式", bool(r.get("candidates")), True)
 
     # 不存在的 m/z 必须优雅降级
+    # ⚠️ 断言用「没有」而不是「没找到」（2026-12-28）
+    # ----------------------------------------------------
+    # 容差改成跟 ppm 走后，这条路径变成了真正会走到的分支：
+    # 1234.5678 ± 0.0062 Da，数据里当然没有。文案改成了「这份数据里没有
+    # m/z ... 的峰」，比原来的「在文件里没找到」更明确说了是哪份数据、
+    # 容差多少 ppm。断言跟着改。
     r2 = solve.solve_from_file(1234.5678, REAL, "POS")
     check("真实文件里没有的 m/z → 降级",
-          any("没找到" in w for w in r2.get("warnings", [])), True)
+          any("没有 m/z" in w for w in r2.get("warnings", [])), True)
+    check("降级警告里写清了容差 ppm",
+          any("ppm" in w and "没有 m/z" in w for w in r2.get("warnings", [])), True)
 else:
     print(f"  跳过（{REAL} 不存在）")
 
@@ -271,6 +279,51 @@ if os.path.exists(QC):
 #    这里锁住「同一个源文件必须映射到同一个固定目录」这条不变式 ——
 #    它一旦被改坏，缓存就永远命中不了，而且是静默退化（只是变慢），
 #    不会报错，只能靠测试发现。
+print()
+print("── 簇判伪时，同位素分不许给高分（2026-12-28 修的 bug）──")
+
+# 🚨 这个测试守的是什么
+# 用户 768.5390 实测暴露的自相矛盾：同一份结果里
+#   评分板：同位素吻合 95 分 —— M+1 / M+2 都与理论吻合
+#   警告条：M+3 该有 2.28% 却完全没找到，这不是真同位素簇
+# 两句话不可能同时成立。根因是 _iso_fit_score 只拿到 obs / theo 两个
+# 字典，不知道 check_isotope_shape 已经把这簇判死了。
+#
+# 修法：把 shape_ok / shape_reasons 传进去，判伪时把分数封到 40。
+
+res768 = solve.solve_from_file(768.5390, QC, "POS", adduct="[M+H]+", ppm=5)
+_iso768 = res768.get("isotope") or {}
+_g768 = solve.grade_result(res768)
+
+check("768.5390 的簇确实被判伪（前提成立）",
+      _iso768.get("shape_ok"), False)
+
+# 核心断言：分数必须被压下来。原来这里是 95。
+check("簇判伪 → 同位素分不再 >40",
+      _g768["iso_score"] is not None and _g768["iso_score"] <= 40, True)
+
+# 文案不许再说「都与理论吻合」—— 那正是矛盾的那半句
+check("簇判伪 → 不再说「都与理论吻合」",
+      "都与理论吻合" in (_g768["iso_note"] or ""), False)
+check("簇判伪 → 说明里点出不能当依据",
+      "不能当依据" in (_g768["iso_note"] or ""), True)
+
+# 反方向：正常的簇不能被误伤，还得给高分
+res317 = solve.solve_from_file(317.0564, QC, "POS", adduct="[M+H]+", ppm=5)
+_g317 = solve.grade_result(res317)
+check("正常簇（317.0564）仍判 shape_ok",
+      (res317.get("isotope") or {}).get("shape_ok"), True)
+check("正常簇仍拿高分（>=85）",
+      _g317["iso_score"] is not None and _g317["iso_score"] >= 85, True)
+check("正常簇仍说「都与理论吻合」",
+      "都与理论吻合" in (_g317["iso_note"] or ""), True)
+
+# 直接查函数：不传 shape_ok 时行为不变（向后兼容，别把旧调用点搞坏）
+_s_iso_compat, _ = solve._iso_fit_score(
+    {"M+1": 50.3, "M+2": 12.4}, {"M+1": 50.3, "M+2": 12.4})
+check("不传 shape_ok 时仍给满分（向后兼容）",
+      round(_s_iso_compat), 100)
+
 print()
 print("── .raw 转换缓存 ──")
 
