@@ -291,32 +291,39 @@ print("── 簇判伪时，同位素分不许给高分（2026-12-28 修的 bug
 #
 # 修法：把 shape_ok / shape_reasons 传进去，判伪时把分数封到 40。
 
-res768 = solve.solve_from_file(768.5390, QC, "POS", adduct="[M+H]+", ppm=5)
-_iso768 = res768.get("isotope") or {}
-_g768 = solve.grade_result(res768)
+# ⚠️ 前 6 项要读真实谱图，必须放在「QC 文件存在」的保护里。
+# 2026-12-28 第一次写时漏了这层，干净 clone 直接 5 项 FAIL ——
+# 而 README 承诺的是「缺文件会跳过，不会崩、也不会假装通过」。
+# 该跳就跳，别让缺数据变成红灯。
+if os.path.exists(QC):
+    res768 = solve.solve_from_file(768.5390, QC, "POS", adduct="[M+H]+", ppm=5)
+    _iso768 = res768.get("isotope") or {}
+    _g768 = solve.grade_result(res768)
 
-check("768.5390 的簇确实被判伪（前提成立）",
-      _iso768.get("shape_ok"), False)
+    check("768.5390 的簇确实被判伪（前提成立）",
+          _iso768.get("shape_ok"), False)
 
-# 核心断言：分数必须被压下来。原来这里是 95。
-check("簇判伪 → 同位素分不再 >40",
-      _g768["iso_score"] is not None and _g768["iso_score"] <= 40, True)
+    # 核心断言：分数必须被压下来。原来这里是 95。
+    check("簇判伪 → 同位素分不再 >40",
+          _g768["iso_score"] is not None and _g768["iso_score"] <= 40, True)
 
-# 文案不许再说「都与理论吻合」—— 那正是矛盾的那半句
-check("簇判伪 → 不再说「都与理论吻合」",
-      "都与理论吻合" in (_g768["iso_note"] or ""), False)
-check("簇判伪 → 说明里点出不能当依据",
-      "不能当依据" in (_g768["iso_note"] or ""), True)
+    # 文案不许再说「都与理论吻合」—— 那正是矛盾的那半句
+    check("簇判伪 → 不再说「都与理论吻合」",
+          "都与理论吻合" in (_g768["iso_note"] or ""), False)
+    check("簇判伪 → 说明里点出不能当依据",
+          "不能当依据" in (_g768["iso_note"] or ""), True)
 
-# 反方向：正常的簇不能被误伤，还得给高分
-res317 = solve.solve_from_file(317.0564, QC, "POS", adduct="[M+H]+", ppm=5)
-_g317 = solve.grade_result(res317)
-check("正常簇（317.0564）仍判 shape_ok",
-      (res317.get("isotope") or {}).get("shape_ok"), True)
-check("正常簇仍拿高分（>=85）",
-      _g317["iso_score"] is not None and _g317["iso_score"] >= 85, True)
-check("正常簇仍说「都与理论吻合」",
-      "都与理论吻合" in (_g317["iso_note"] or ""), True)
+    # 反方向：正常的簇不能被误伤，还得给高分
+    res317 = solve.solve_from_file(317.0564, QC, "POS", adduct="[M+H]+", ppm=5)
+    _g317 = solve.grade_result(res317)
+    check("正常簇（317.0564）仍判 shape_ok",
+          (res317.get("isotope") or {}).get("shape_ok"), True)
+    check("正常簇仍拿高分（>=85）",
+          _g317["iso_score"] is not None and _g317["iso_score"] >= 85, True)
+    check("正常簇仍说「都与理论吻合」",
+          "都与理论吻合" in (_g317["iso_note"] or ""), True)
+else:
+    print(f"  跳过 6 项（{QC} 不存在）")
 
 # 直接查函数：不传 shape_ok 时行为不变（向后兼容，别把旧调用点搞坏）
 _s_iso_compat, _ = solve._iso_fit_score(

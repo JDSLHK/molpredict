@@ -2,7 +2,7 @@
 
 > **只填一个 m/z，剩下的交给它。** 选一份 `.raw` / `.mzXML` / `.mzML`，同位素、二级谱碎片、RDBE 全部自动算好，你直接看结论。
 
-**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.5-win64.zip`（44.6 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
+**Windows 免安装** —— 下载 [Releases](../../releases/latest) 里的 `MolPredict-v1.0.6-win64.zip`（44.6 MB），解压双击 `MolPredict.exe` 就能用，不需要装 Python。
 
 ---
 
@@ -228,7 +228,7 @@
 
 ### 用打包版（推荐）
 
-1. 从 [Releases](../../releases/latest) 下载 `MolPredict-v1.0.5-win64.zip`
+1. 从 [Releases](../../releases/latest) 下载 `MolPredict-v1.0.6-win64.zip`
 2. 解压到任意目录（**不要只把 exe 拖出来**，`_internal/` 要跟它在一起）
 3. 双击 `MolPredict.exe`
 
@@ -442,25 +442,26 @@ python app.py               # 从源码跑界面
 跑测试：
 
 ```bash
-python test_core.py         # 94 项：分子式解析、质量计算、化学规则
-python test_solve.py        # 68 项：完整推断流程（缺 testdata 时只跑 51 项）
+python test_core.py         #  94 项：分子式解析、质量计算、化学规则
+python test_solve.py        #  77 项：完整推断流程（缺 testdata 时跑 53 项）
 python test_compound.py     # 129 项：化合物库查询
-python test_ms2.py          # 28 项：二级谱匹配
-python test_convert_ui.py   # 29 项：.raw 转换链路与界面状态
+python test_ms2.py          #  28 项：二级谱匹配
+python test_shape_judge.py  #   8 项：同位素簇形状判别
+python test_convert_ui.py   #  29 项：.raw 转换链路与界面状态
 ```
 
-**这 348 项是按「有 `testdata/`」算的，clone 下来直接跑会少 46 项** —— 因为原始质谱数据不进仓库（体积大、含实验数据，见 `.gitignore`）：
+**这 365 项是按「有 `testdata/`」算的，clone 下来直接跑是 312 项** —— 因为原始质谱数据不进仓库（体积大、含实验数据，见 `.gitignore`）：
 
 | 缺数据时 | 项数变化 | 原因 |
 |---|---|---|
-| `test_solve.py` | 68 → **51** | 两整块要读真实 mzXML 的用例整块跳过 |
+| `test_solve.py` | 77 → **53** | 两整块要读真实 mzXML 的用例整块跳过 |
 | `test_convert_ui.py` | 29 → **0** | 5 组全要真实 `.raw`，整组跳过 |
 
-`test_core.py` / `test_compound.py` / `test_ms2.py` 三项在任何环境都是满的（94 + 129 + 28 = 251 项），不需要任何外部数据。
+`test_core.py` / `test_compound.py` / `test_ms2.py` / `test_shape_judge.py` 在任何环境都是满的（94 + 129 + 28 + 8 = 259 项），不需要任何外部数据。
 
-想跑满 348 项：把 `QC-1_POS.mzXML` 和 `Blk_01_POS.raw` 放进 `testdata/`。跳过的测试会自己打印缺哪个文件、怎么补，不会崩，也不会假装通过。
+想跑满 365 项：把 `QC-1_POS.mzXML` 和 `Blk_01_POS.raw` 放进 `testdata/`。跳过的测试会自己打印缺哪个文件、怎么补，不会崩，也不会假装通过。
 
-（干净 clone 直接跑，一共 302 项：94 + 51 + 129 + 28。）
+（干净 clone 直接跑，一共 312 项：94 + 53 + 129 + 28 + 8。）
 
 打好包：
 
@@ -469,7 +470,7 @@ python test_convert_ui.py   # 29 项：.raw 转换链路与界面状态
 pyinstaller MolPredict.spec --noconfirm
 MolPredict.exe --selftest    # 在 dist/MolPredict/ 里跑，确认这份是完整的
 
-# 压成发布包 → MolPredict-v1.0.5-win64.zip
+# 压成发布包 → MolPredict-v1.0.6-win64.zip
 python _pack_zip.py
 # 发新版时：python _pack_zip.py 1.0.6（不用改脚本里的常量）
 ```
@@ -480,7 +481,7 @@ python _pack_zip.py
 
 ```bash
 python _upload_asset.py --md5                    # 生成 MD5.txt
-python _upload_asset.py <release_id> MolPredict-v1.0.5-win64.zip
+python _upload_asset.py <release_id> MolPredict-v1.0.6-win64.zip
 python _upload_asset.py <release_id> MD5.txt
 ```
 

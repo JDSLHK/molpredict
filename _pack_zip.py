@@ -30,7 +30,7 @@ import os
 import sys
 import zipfile
 
-VERSION = "1.0.5"          # 发新版时改这里，或命令行传参
+VERSION = "1.0.6"          # 发新版时改这里，或命令行传参
 
 SRC = "dist/MolPredict"
 ROOT = "MolPredict"        # zip 里的顶层目录名
