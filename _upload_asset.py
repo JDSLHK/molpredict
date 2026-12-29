@@ -36,20 +36,54 @@ RETRIES = 3
 
 
 def get_token() -> str:
-    """从 git 凭据管理器取 GitHub token。
+    """取 GitHub token。两条路，先走不弹窗的。
 
-    不读环境变量、不读 ~/.netrc —— 这台机器上 token 就存在 Windows
-    凭据管理器里（`credential.helper=manager`），git 自己也是从那儿拿的。
+    ① Windows 凭据管理器（pywin32 直接读，不弹窗）
+       条目名是 `git:https://github.com`，用户名 JDSLHK。
+    ② 退回 `git credential fill`
+       注意：凭据助手是 `manager`（GCM），它在新开进程里会弹 GUI 窗口
+       要授权。在非交互环境（脚本、CI、自动化）里会一直卡着等到超时，
+       所以只当兜底，且必须带超时。
+
+    2026-12-29 补：之前只走 ②，在自动化里连查个 release 列表都卡死三分钟。
     """
-    out = subprocess.run(
-        ["git", "credential", "fill"],
-        input="protocol=https\nhost=github.com\n\n",
-        capture_output=True, text=True, check=True,
-    ).stdout
+    try:
+        import win32cred
+        for target in ("git:https://github.com",
+                       "git:https://x-access-token@github.com"):
+            try:
+                c = win32cred.CredRead(target, win32cred.CRED_TYPE_GENERIC)
+            except Exception:
+                continue
+            blob = c["CredentialBlob"]
+            if isinstance(blob, bytes):
+                try:
+                    pw = blob.decode("utf-16-le")
+                except UnicodeDecodeError:
+                    pw = blob.decode("utf-8", "replace")
+            else:
+                pw = blob
+            pw = (pw or "").strip()
+            if pw:
+                return pw
+    except ImportError:
+        pass
+
+    try:
+        out = subprocess.run(
+            ["git", "credential", "fill"],
+            input="protocol=https\nhost=github.com\n\n",
+            capture_output=True, text=True, check=True, timeout=20,
+        ).stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        raise SystemExit(
+            f"取不到 token：{type(e).__name__}: {e}\n"
+            "装 pywin32（pip install pywin32）让它直接读凭据管理器，"
+            "或设 GH_TOKEN 环境变量。")
     for line in out.splitlines():
         if line.startswith("password="):
-            return line.split("=", 1)[1]
-    raise SystemExit("git 凭据管理器里没找到 github.com 的密码")
+            return line.split("=", 1)[1].strip()
+    raise SystemExit("凭据里没找到 github.com 的密码")
 
 
 def api(token: str, method: str, path: str, body: bytes | None = None):
@@ -130,9 +164,19 @@ def make_md5(zip_path: str = None) -> int:
     """生成 MD5.txt，格式跟历史版本一致（md5sum 的 `*` 二进制模式）。
 
     两行：发布 zip + 里面的 exe。以前几个版本都这么发，保持一致。
+
+    ⚠️ exe 的 MD5 必须**从 zip 里读**，不能从 dist/ 目录读（2026-12-29 踩到）
+    -------------------------------------------------------------------
+    原来这里读 `dist/MolPredict/MolPredict.exe`。但 dist/ 是上一版留下的
+    目录，本次构建打在 dist_new/ —— 结果 MD5.txt 会写着新 zip + 旧 exe，
+    两个哈希对不上，用户按 MD5.txt 校验反而以为包坏了。
+
+    从 zip 里解出那一个 exe 再算，天然对齐：MD5.txt 描述的永远是包里
+    真实装的东西，不受 dist/ 是否过期影响。
     """
     import glob
     import hashlib
+    import zipfile
 
     if zip_path is None:
         cands = sorted(glob.glob("MolPredict-v*-win64.zip"),
@@ -142,19 +186,31 @@ def make_md5(zip_path: str = None) -> int:
             return 2
         zip_path = cands[-1]
 
-    def md5(p):
+    def md5_file(p):
         h = hashlib.md5()
         with open(p, "rb") as f:
             for c in iter(lambda: f.read(1 << 20), b""):
                 h.update(c)
         return h.hexdigest()
 
-    exe = os.path.join("dist", "MolPredict", "MolPredict.exe")
-    lines = [f"{md5(zip_path)} *{os.path.basename(zip_path)}"]
-    if os.path.isfile(exe):
-        lines.append(f"{md5(exe)} *MolPredict/MolPredict.exe")
-    else:
-        print(f"  ⚠️ 没找到 {exe}，只写 zip 那行")
+    lines = [f"{md5_file(zip_path)} *{os.path.basename(zip_path)}"]
+
+    # 从 zip 里取 exe：只读那一个成员，不落盘
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            names = [n for n in z.namelist()
+                     if n.count("/") == 1 and n.endswith("/MolPredict.exe")]
+            if names:
+                h = hashlib.md5()
+                with z.open(names[0]) as f:
+                    for c in iter(lambda: f.read(1 << 20), b""):
+                        h.update(c)
+                lines.append(f"{h.hexdigest()} *{names[0]}")
+            else:
+                print(f"  ⚠️ {os.path.basename(zip_path)} 里没找到 "
+                      f"MolPredict/MolPredict.exe，只写 zip 那行")
+    except zipfile.BadZipFile:
+        print(f"  ⚠️ {zip_path} 不是有效 zip，只写 zip 那行")
     # 用 \n 而不是 Windows 的 \r\n：md5sum -c 在 Linux/macOS 上
     # 遇到 \r 会当成文件名的一部分，报「找不到文件」。
     with open("MD5.txt", "w", encoding="utf-8", newline="\n") as f:
